@@ -155,10 +155,11 @@ fn q(s: &str) -> String {
 }
 
 /// (name, url) of the classical text rule sets the Clash formats load.
-const CLASH_SETS: [(&str, &str); 4] = [
+const CLASH_SETS: [(&str, &str); 5] = [
     ("GlobalMedia", "Clash/GlobalMedia/GlobalMedia.list"),
     ("YouTube", "Clash/YouTube/YouTube.list"),
     ("AI", ""),
+    ("Apple", "Clash/Apple/Apple.list"),
     ("ChinaMax", "Clash/ChinaMax/ChinaMax.list"),
 ];
 
@@ -251,7 +252,9 @@ fn clash(plan: &Plan, stash: bool) -> String {
     // no-resolve: a domain is not looked up just to test GEOIP, which would
     // send every foreign site the user visits to the domestic resolvers.
     // China domains are matched by ChinaMax above; GEOIP covers bare IPs.
-    let _ = write!(y, "  - RULE-SET,ChinaMax,DIRECT\n  - GEOIP,CN,DIRECT,no-resolve\n  - MATCH,{PROXY}\n");
+    // Apple (updates, iCloud, App Store) has mainland CDNs and is not in
+    // ChinaMax, so it goes direct by its own list.
+    let _ = write!(y, "  - RULE-SET,Apple,DIRECT,no-resolve\n  - RULE-SET,ChinaMax,DIRECT\n  - GEOIP,CN,DIRECT,no-resolve\n  - MATCH,{PROXY}\n");
     y
 }
 
@@ -305,7 +308,7 @@ fn singbox(plan: &Plan) -> String {
     }
     rules.push(json!({"rule_set": ["youtube", "media"], "outbound": MEDIA}));
     rules.push(json!({"rule_set": ["ai"], "outbound": AI}));
-    rules.push(json!({"rule_set": ["cn", "cn-ip"], "outbound": "direct"}));
+    rules.push(json!({"rule_set": ["apple", "cn", "cn-ip"], "outbound": "direct"}));
 
     let cfg = json!({
         "log": {"level": "warn"},
@@ -315,7 +318,7 @@ fn singbox(plan: &Plan) -> String {
                 {"type": "https", "tag": "ali", "server": "dns.alidns.com", "domain_resolver": "bootstrap"},
                 {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": PROXY}
             ],
-            "rules": [{"rule_set": ["cn"], "server": "ali"}],
+            "rules": [{"rule_set": ["apple", "cn"], "server": "ali"}],
             "final": "remote"
         },
         "inbounds": [
@@ -329,6 +332,7 @@ fn singbox(plan: &Plan) -> String {
                 set("youtube", "geosite/youtube"),
                 set("media", "geosite/category-entertainment"),
                 set("ai", "geosite/category-ai-!cn"),
+                set("apple", "geosite/apple"),
                 set("cn", "geosite/cn"),
                 set("cn-ip", "geoip/cn"),
             ],
@@ -387,7 +391,7 @@ fn surge(plan: &Plan) -> String {
     for set in ["OpenAI", "Claude", "Gemini", "Copilot"] {
         let _ = writeln!(s, "RULE-SET,{BM}/Surge/{set}/{set}.list,{AI}");
     }
-    let _ = write!(s, "RULE-SET,LAN,DIRECT\nDOMAIN-SET,{BM}/Surge/ChinaMax/ChinaMax_Domain.list,DIRECT\nGEOIP,CN,DIRECT,no-resolve\nFINAL,{PROXY},dns-failed\n");
+    let _ = write!(s, "RULE-SET,LAN,DIRECT\nRULE-SET,{BM}/Surge/Apple/Apple.list,DIRECT\nDOMAIN-SET,{BM}/Surge/ChinaMax/ChinaMax_Domain.list,DIRECT\nGEOIP,CN,DIRECT,no-resolve\nFINAL,{PROXY},dns-failed\n");
     s
 }
 
