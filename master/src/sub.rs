@@ -109,6 +109,9 @@ fn proxies(user: &User, entries: &[&Node], trusted: &[i64]) -> Vec<Proxy> {
 
 /// What every format renders.
 struct Plan {
+    /// Extra addresses sent DIRECT (the `direct_cidrs` setting), e.g. the
+    /// master's own IP so SSH to it does not go out through an entry.
+    direct: Vec<String>,
     proxies: Vec<Proxy>,
     /// This subscription's own URL, for Surge's managed profile.
     url: String,
@@ -126,6 +129,24 @@ const TG: [(&str, &[&str]); 3] = [
     ("TG DC2/4 欧洲", &["149.154.160.0/21", "149.154.168.0/22", "91.108.4.0/22", "91.108.8.0/22", "2001:67c:4e8::/48", "2001:b28:f23c::/48"]),
     ("TG DC5 新加坡", &["91.108.56.0/22", "91.108.16.0/22", "2001:b28:f23f::/48"]),
 ];
+
+/// `direct_cidrs` setting: addresses or CIDRs separated by commas, spaces or
+/// newlines. Anything that is not one is dropped, so a typo cannot inject
+/// rule text; a bare address becomes /32 or /128.
+fn parse_cidrs(v: &str) -> Vec<String> {
+    v.split(|c: char| c == ',' || c.is_whitespace())
+        .filter_map(|t| {
+            let (ip, len) = t.split_once('/').map_or((t, None), |(a, b)| (a, Some(b)));
+            let ip: std::net::IpAddr = ip.parse().ok()?;
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            let len: u8 = match len {
+                Some(l) => l.parse().ok().filter(|l| *l <= max)?,
+                None => max,
+            };
+            Some(format!("{ip}/{len}"))
+        })
+        .collect()
+}
 
 /// Clash / Surge rule for one CIDR, without a DNS lookup.
 fn cidr_rule(c: &str, group: &str) -> String {
@@ -249,6 +270,9 @@ fn clash(plan: &Plan, stash: bool) -> String {
     for c in PRIVATE_V6 {
         let _ = writeln!(y, "  - IP-CIDR6,{c},DIRECT,no-resolve");
     }
+    for c in &plan.direct {
+        let _ = writeln!(y, "  - {}", q(&cidr_rule(c, "DIRECT")));
+    }
     // no-resolve: a domain is not looked up just to test GEOIP, which would
     // send every foreign site the user visits to the domestic resolvers.
     // China domains are matched by ChinaMax above; GEOIP covers bare IPs.
@@ -303,6 +327,9 @@ fn singbox(plan: &Plan) -> String {
         json!({"protocol": "dns", "action": "hijack-dns"}),
         json!({"ip_is_private": true, "outbound": "direct"}),
     ];
+    if !plan.direct.is_empty() {
+        rules.push(json!({"ip_cidr": plan.direct, "outbound": "direct"}));
+    }
     for (group, cidrs) in TG {
         rules.push(json!({"ip_cidr": cidrs, "outbound": group}));
     }
@@ -381,6 +408,9 @@ fn surge(plan: &Plan) -> String {
         let _ = writeln!(s, "{g} = select, {all}");
     }
     s.push_str("\n[Rule]\n");
+    for c in &plan.direct {
+        let _ = writeln!(s, "{}", cidr_rule(c, "DIRECT"));
+    }
     for (group, cidrs) in TG {
         for c in cidrs {
             let _ = writeln!(s, "{}", cidr_rule(c, group));
@@ -510,7 +540,8 @@ fn render(app: &App, token: &str, query: SubQuery, headers: &HeaderMap) -> Respo
 
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
     let format = query.format.as_deref().and_then(Format::parse).unwrap_or_else(|| Format::from_agent(&ua));
-    let plan = Plan { proxies: list, url: format!("{}/s/{token}?format=surge", api::base_url(app, headers)) };
+    let direct = db::get_setting(&app.reader(), "direct_cidrs").ok().flatten().map(|v| parse_cidrs(&v)).unwrap_or_default();
+    let plan = Plan { direct, proxies: list, url: format!("{}/s/{token}?format=surge", api::base_url(app, headers)) };
 
     let used = nodecfg::user_used(&world, &user, now());
     let mut info = format!("upload=0; download={used}; total={}", user.quota_bytes);
@@ -544,8 +575,18 @@ fn render(app: &App, token: &str, query: SubQuery, headers: &HeaderMap) -> Respo
 mod tests {
     use super::*;
 
+    #[test]
+    fn direct_cidrs() {
+        assert_eq!(parse_cidrs("203.0.113.7, 2001:db8::/32\nbad 10.0.0.0/33 1.2.3.4/24,DIRECT"), ["203.0.113.7/32", "2001:db8::/32", "1.2.3.4/24"]);
+        let p = plan();
+        assert!(clash(&p, false).contains("IP-CIDR,203.0.113.7/32,DIRECT,no-resolve"));
+        assert!(surge(&p).contains("IP-CIDR,203.0.113.7/32,DIRECT,no-resolve"));
+        assert!(singbox(&p).contains("203.0.113.7/32"));
+    }
+
     fn plan() -> Plan {
         Plan {
+            direct: vec!["203.0.113.7/32".into()],
             proxies: vec![
                 Proxy {
                     name: "东京 · AnyTLS".into(),
@@ -590,7 +631,7 @@ mod tests {
 
     #[test]
     fn empty_groups_fall_back_to_direct() {
-        let p = Plan { proxies: Vec::new(), url: String::new() };
+        let p = Plan { direct: Vec::new(), proxies: Vec::new(), url: String::new() };
         assert!(clash(&p, false).contains("proxies: [DIRECT]"));
         assert!(surge(&p).contains("PROXY = select, DIRECT"));
         assert!(singbox(&p).contains("\"direct\""));
