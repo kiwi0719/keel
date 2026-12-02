@@ -23,7 +23,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::api;
 use crate::app::App;
@@ -53,14 +55,68 @@ impl Proxy {
     }
 }
 
+/// The address a subscription gives clients for an entry, and the domain it
+/// came from, if any. Always IPv4: no IPv6 address ever goes into a
+/// subscription, whatever node it is. An IPv4 host is used as it is; a domain
+/// host becomes its A record (the domain itself if the lookup fails, so the
+/// entry does not vanish over a DNS hiccup). An entry with no host falls back
+/// to the address it last connected from, and when that is IPv6 it says
+/// nothing about the node's IPv4, so the entry is left out until it is given a
+/// host: a domain with an A record.
+fn v4_server(n: &Node, resolve: &dyn Fn(&str) -> Option<Ipv4Addr>) -> Option<(String, Option<String>)> {
+    let addr = n.address().trim();
+    match addr.parse::<IpAddr>() {
+        _ if addr.is_empty() => None,
+        Ok(IpAddr::V4(v)) => Some((v.to_string(), None)),
+        Ok(IpAddr::V6(_)) => None,
+        // "[2001:db8::1]" and the like: not a domain either.
+        Err(_) if addr.contains(':') => None,
+        Err(_) => Some((resolve(addr).map_or_else(|| addr.to_string(), |v| v.to_string()), Some(addr.to_string()))),
+    }
+}
+
+/// How long an answer from `resolve_v4` is reused, and how long a lookup may
+/// take before the last answer (or the domain itself) is used instead.
+const V4_TTL: Duration = Duration::from_secs(300);
+const V4_WAIT: Duration = Duration::from_secs(3);
+
+/// Domain -> its IPv4 (None: it has none) and when that was looked up.
+static V4: Mutex<Option<HashMap<String, (Option<Ipv4Addr>, Instant)>>> = Mutex::new(None);
+
+/// The public IPv4 a domain points at, looked up on the master and kept for
+/// a few minutes. A lookup that fails or times out keeps the last answer. Runs
+/// on the blocking pool, where the subscription is rendered.
+fn resolve_v4(name: &str) -> Option<Ipv4Addr> {
+    let key = name.to_ascii_lowercase();
+    let cached = V4.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned());
+    if let Some((ip, at)) = &cached {
+        if at.elapsed() < V4_TTL {
+            return *ip;
+        }
+    }
+    let fresh = tokio::runtime::Handle::try_current().ok().and_then(|h| {
+        h.block_on(async {
+            let addrs = tokio::time::timeout(V4_WAIT, tokio::net::lookup_host((key.as_str(), 0))).await.ok()?.ok()?;
+            Some(addrs.filter_map(|a| if let IpAddr::V4(v) = a.ip() { Some(v) } else { None }).find(|v| crate::dns::public_ip(&IpAddr::V4(*v))))
+        })
+    });
+    match fresh {
+        Some(ip) => {
+            V4.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, (ip, Instant::now()));
+            ip
+        }
+        None => cached.and_then(|(ip, _)| ip),
+    }
+}
+
 /// `trusted`: entries whose AnyTLS currently serves a CA-issued certificate.
-fn proxies(user: &User, entries: &[&Node], trusted: &[i64]) -> Vec<Proxy> {
+fn proxies(user: &User, entries: &[&Node], trusted: &[i64], resolve: &dyn Fn(&str) -> Option<Ipv4Addr>) -> Vec<Proxy> {
     let mut list = Vec::new();
     for n in entries {
-        let server = n.address().to_string();
-        if server.is_empty() {
-            continue;
-        }
+        let Some((server, domain)) = v4_server(n, resolve) else { continue };
+        // Clients dial an address, not the domain it came from, so they still
+        // need that name to check the certificate against.
+        let anytls_sni = if n.anytls_sni.is_empty() { domain.unwrap_or_default() } else { n.anytls_sni.clone() };
         let (password, uuid) = user.credentials_for(n.id);
         let label = if n.name.is_empty() { n.code.clone() } else { n.name.clone() };
         // Both protocols on one entry get a suffix; a lone one keeps the
@@ -81,7 +137,7 @@ fn proxies(user: &User, entries: &[&Node], trusted: &[i64]) -> Vec<Proxy> {
                 name: named("AnyTLS"),
                 kind: Kind::AnyTls {
                     password,
-                    sni: n.anytls_sni.clone(),
+                    sni: anytls_sni,
                     verify,
                     pin,
                 },
@@ -112,6 +168,9 @@ struct Plan {
     /// Extra addresses sent DIRECT (the `direct_cidrs` setting), e.g. the
     /// master's own IP so SSH to it does not go out through an entry.
     direct: Vec<String>,
+    /// Domains (and their subdomains) sent DIRECT (the `direct_domains`
+    /// setting), e.g. the backends of mini programs that ChinaMax lacks.
+    direct_domains: Vec<String>,
     proxies: Vec<Proxy>,
     /// This subscription's own URL, for Surge's managed profile.
     url: String,
@@ -147,6 +206,39 @@ fn parse_cidrs(v: &str) -> Vec<String> {
         })
         .collect()
 }
+
+/// `direct_domains` setting: domains separated by commas, spaces or newlines.
+/// A leading `*.` or `.` is dropped; anything that is not a plain hostname is
+/// discarded, so a typo cannot inject rule text.
+fn parse_domains(v: &str) -> Vec<String> {
+    v.split(|c: char| c == ',' || c.is_whitespace())
+        .filter_map(|t| {
+            let d = t.trim_start_matches("*.").trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+            let ok = d.contains('.')
+                && d.len() <= 253
+                && d.split('.').all(|l| {
+                    !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                });
+            ok.then_some(d)
+        })
+        .collect()
+}
+
+/// Apps whose traffic goes DIRECT whole, as mihomo process names: Android
+/// packages, then macOS and Windows processes, helpers included (the mini
+/// program runtime is a separate process on the desktop).
+const DIRECT_APPS: [&str; 10] = [
+    "com.tencent.mm",
+    "com.eg.android.AlipayGphone",
+    "WeChat",
+    "WeChatAppEx",
+    "WeChatAppEx Helper",
+    "WeChat.exe",
+    "Weixin.exe",
+    "WeChatAppEx.exe",
+    "Alipay",
+    "Alipay.exe",
+];
 
 /// Clash / Surge rule for one CIDR, without a DNS lookup.
 fn cidr_rule(c: &str, group: &str) -> String {
@@ -258,6 +350,15 @@ fn clash(plan: &Plan, stash: bool) -> String {
         }
     }
     y.push_str("rules:\n");
+    // Mini programs talk to their own merchants' backends, on domains no list
+    // can enumerate, so WeChat and Alipay go direct as whole apps (package
+    // names on Android, process names on the desktop). Stash and Surge on iOS
+    // cannot tell apps apart and do not get these.
+    if !stash {
+        for p in DIRECT_APPS {
+            let _ = writeln!(y, "  - PROCESS-NAME,{p},DIRECT");
+        }
+    }
     for (group, cidrs) in TG {
         for c in cidrs {
             let _ = writeln!(y, "  - {}", q(&cidr_rule(c, group)));
@@ -273,12 +374,16 @@ fn clash(plan: &Plan, stash: bool) -> String {
     for c in &plan.direct {
         let _ = writeln!(y, "  - {}", q(&cidr_rule(c, "DIRECT")));
     }
-    // no-resolve: a domain is not looked up just to test GEOIP, which would
-    // send every foreign site the user visits to the domestic resolvers.
-    // China domains are matched by ChinaMax above; GEOIP covers bare IPs.
-    // Apple (updates, iCloud, App Store) has mainland CDNs and is not in
-    // ChinaMax, so it goes direct by its own list.
-    let _ = write!(y, "  - RULE-SET,Apple,DIRECT,no-resolve\n  - RULE-SET,ChinaMax,DIRECT\n  - GEOIP,CN,DIRECT,no-resolve\n  - MATCH,{PROXY}\n");
+    for d in &plan.direct_domains {
+        let _ = writeln!(y, "  - DOMAIN-SUFFIX,{d},DIRECT");
+    }
+    // GEOIP,CN resolves a domain nothing above matched, and sends it DIRECT
+    // when the address is in China. That is what catches the backends of mini
+    // programs, on domains no list enumerates, where apps cannot be told apart
+    // (iOS). The price: every foreign domain the user visits is also looked up
+    // at the client's resolvers, domestic ones in mihomo and Surge. Apple (updates, iCloud, App Store) has mainland
+    // CDNs and is not in ChinaMax, so it goes direct by its own list.
+    let _ = write!(y, "  - RULE-SET,Apple,DIRECT,no-resolve\n  - RULE-SET,ChinaMax,DIRECT\n  - GEOIP,CN,DIRECT\n  - MATCH,{PROXY}\n");
     y
 }
 
@@ -329,6 +434,9 @@ fn singbox(plan: &Plan) -> String {
     ];
     if !plan.direct.is_empty() {
         rules.push(json!({"ip_cidr": plan.direct, "outbound": "direct"}));
+    }
+    if !plan.direct_domains.is_empty() {
+        rules.push(json!({"domain_suffix": plan.direct_domains, "outbound": "direct"}));
     }
     for (group, cidrs) in TG {
         rules.push(json!({"ip_cidr": cidrs, "outbound": group}));
@@ -411,6 +519,9 @@ fn surge(plan: &Plan) -> String {
     for c in &plan.direct {
         let _ = writeln!(s, "{}", cidr_rule(c, "DIRECT"));
     }
+    for d in &plan.direct_domains {
+        let _ = writeln!(s, "DOMAIN-SUFFIX,{d},DIRECT");
+    }
     for (group, cidrs) in TG {
         for c in cidrs {
             let _ = writeln!(s, "{}", cidr_rule(c, group));
@@ -421,7 +532,7 @@ fn surge(plan: &Plan) -> String {
     for set in ["OpenAI", "Claude", "Gemini", "Copilot"] {
         let _ = writeln!(s, "RULE-SET,{BM}/Surge/{set}/{set}.list,{AI}");
     }
-    let _ = write!(s, "RULE-SET,LAN,DIRECT\nRULE-SET,{BM}/Surge/Apple/Apple.list,DIRECT\nDOMAIN-SET,{BM}/Surge/ChinaMax/ChinaMax_Domain.list,DIRECT\nGEOIP,CN,DIRECT,no-resolve\nFINAL,{PROXY},dns-failed\n");
+    let _ = write!(s, "RULE-SET,LAN,DIRECT\nRULE-SET,{BM}/Surge/Apple/Apple.list,DIRECT\nDOMAIN-SET,{BM}/Surge/ChinaMax/ChinaMax_Domain.list,DIRECT\nGEOIP,CN,DIRECT\nFINAL,{PROXY},dns-failed\n");
     s
 }
 
@@ -536,12 +647,13 @@ fn render(app: &App, token: &str, query: SubQuery, headers: &HeaderMap) -> Respo
             .map(|n| n.id)
             .collect()
     };
-    let list = if user.enabled { proxies(&user, &entries, &trusted) } else { Vec::new() };
+    let list = if user.enabled { proxies(&user, &entries, &trusted, &resolve_v4) } else { Vec::new() };
 
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
     let format = query.format.as_deref().and_then(Format::parse).unwrap_or_else(|| Format::from_agent(&ua));
     let direct = db::get_setting(&app.reader(), "direct_cidrs").ok().flatten().map(|v| parse_cidrs(&v)).unwrap_or_default();
-    let plan = Plan { direct, proxies: list, url: format!("{}/s/{token}?format=surge", api::base_url(app, headers)) };
+    let direct_domains = db::get_setting(&app.reader(), "direct_domains").ok().flatten().map(|v| parse_domains(&v)).unwrap_or_default();
+    let plan = Plan { direct, direct_domains, proxies: list, url: format!("{}/s/{token}?format=surge", api::base_url(app, headers)) };
 
     let used = nodecfg::user_used(&world, &user, now());
     let mut info = format!("upload=0; download={used}; total={}", user.quota_bytes);
@@ -584,9 +696,25 @@ mod tests {
         assert!(singbox(&p).contains("203.0.113.7/32"));
     }
 
+    #[test]
+    fn direct_domains() {
+        assert_eq!(parse_domains("*.Mp.Example.cn, api.foo.com\nbad_name.com x,y a.b\nfoo.com\n-a.com a..b.com"), ["mp.example.cn", "api.foo.com", "a.b", "foo.com"]);
+        let p = plan();
+        assert!(clash(&p, false).contains("DOMAIN-SUFFIX,mp.example.cn,DIRECT"));
+        assert!(clash(&p, false).contains("PROCESS-NAME,com.tencent.mm,DIRECT"));
+        assert!(!clash(&p, true).contains("PROCESS-NAME"));
+        assert!(!surge(&p).contains("PROCESS-NAME"));
+        assert!(clash(&p, true).contains("GEOIP,CN,DIRECT\n"));
+        assert!(!clash(&p, true).contains("dns:"));
+        assert!(surge(&p).contains("GEOIP,CN,DIRECT\n"));
+        assert!(surge(&p).contains("DOMAIN-SUFFIX,mp.example.cn,DIRECT"));
+        assert!(singbox(&p).contains("\"domain_suffix\""));
+    }
+
     fn plan() -> Plan {
         Plan {
             direct: vec!["203.0.113.7/32".into()],
+            direct_domains: vec!["mp.example.cn".into()],
             proxies: vec![
                 Proxy {
                     name: "东京 · AnyTLS".into(),
@@ -623,6 +751,65 @@ mod tests {
     }
 
     #[test]
+    fn subscriptions_are_ipv4_only() {
+        let user = User {
+            id: 1,
+            name: "u".into(),
+            plan: String::new(),
+            quota_bytes: 0,
+            expire_at: 0,
+            reset_day: 1,
+            reset_period: String::new(),
+            reset_seq: 0,
+            enabled: true,
+            anytls_password: "pw".into(),
+            uuid: "00000000-0000-4000-8000-000000000000".into(),
+            ss_key: String::new(),
+            sub_token: "t".into(),
+            per_entry: false,
+        };
+        // ACME entries count as verifiable once trusted, so each yields an AnyTLS proxy.
+        let entry = |id: i64, host: &str, last_ip: &str, sni: &str| Node {
+            id,
+            name: format!("n{id}"),
+            host: host.into(),
+            last_ip: last_ip.into(),
+            anytls_on: true,
+            anytls_port: 443,
+            anytls_sni: sni.into(),
+            anytls_acme: true,
+            ..Node::default()
+        };
+        let nodes = [
+            entry(1, "", "2001:db8::a", "a.example.com"),   // last seen over IPv6, no host: left out
+            entry(2, "[2001:db8::b]", "", ""),              // IPv6 typed as the host: left out
+            entry(3, "2001:db8::c", "", ""),                // so is a bare one
+            entry(4, "de.example.com", "2001:db8::d", ""),  // a domain: its A record, the domain kept as TLS name
+            entry(5, "", "198.51.100.5", ""),               // seen over IPv4: that address
+            entry(6, "198.51.100.6", "2001:db8::e", ""),    // an IPv4 host wins over last_ip
+            entry(7, "gone.example.com", "", "x.example.com"), // lookup fails: the domain itself, never v6
+        ];
+        let refs: Vec<&Node> = nodes.iter().collect();
+        let resolve = |name: &str| (name == "de.example.com").then(|| Ipv4Addr::new(203, 0, 113, 4));
+        let list = proxies(&user, &refs, &[1, 2, 3, 4, 5, 6, 7], &resolve);
+        let got: Vec<(String, String)> = list
+            .iter()
+            .map(|p| match &p.kind {
+                Kind::AnyTls { sni, .. } => (p.server.clone(), sni.clone()),
+                _ => unreachable!(),
+            })
+            .collect();
+        let want = [
+            ("203.0.113.4", "de.example.com"),
+            ("198.51.100.5", ""),
+            ("198.51.100.6", ""),
+            ("gone.example.com", "x.example.com"),
+        ];
+        assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
+        assert!(!clash(&Plan { direct: vec![], direct_domains: vec![], proxies: list, url: String::new() }, false).contains("2001:db8"));
+    }
+
+    #[test]
     fn surge_skips_vless() {
         let s = surge(&plan());
         assert!(s.contains("东京 · AnyTLS = anytls, a.example.com, 443"));
@@ -631,7 +818,7 @@ mod tests {
 
     #[test]
     fn empty_groups_fall_back_to_direct() {
-        let p = Plan { direct: Vec::new(), proxies: Vec::new(), url: String::new() };
+        let p = Plan { direct: Vec::new(), direct_domains: Vec::new(), proxies: Vec::new(), url: String::new() };
         assert!(clash(&p, false).contains("proxies: [DIRECT]"));
         assert!(surge(&p).contains("PROXY = select, DIRECT"));
         assert!(singbox(&p).contains("\"direct\""));
