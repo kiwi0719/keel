@@ -792,7 +792,12 @@ pub fn insert_node(conn: &Connection, role: &str, code: &str, name: &str, now: i
 
 /// Sites a new entry's REALITY inbound borrows (one at random), and the
 /// candidates entries time so the panel can offer the nearest.
-pub const REALITY_DESTS: &[&str] = &["www.apple.com", "www.microsoft.com", "www.amazon.com", "www.cloudflare.com", "www.samsung.com", "www.nvidia.com"];
+///
+/// Each must send handshake records of at most 8192 bytes: the REALITY server
+/// mirrors the site's records and gives up on a longer one (`realitySize` in
+/// third_party/utls/reality.go), so every client is dropped. www.microsoft.com
+/// is not here for that reason: its Certificate record is about 8.3 KB.
+pub const REALITY_DESTS: &[&str] = &["www.apple.com", "www.amazon.com", "www.cloudflare.com", "www.samsung.com", "www.nvidia.com"];
 
 /// A new user never gets a deleted user's id: usage is stored by the
 /// counter name u<id>, which would carry over.
