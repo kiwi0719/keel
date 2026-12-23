@@ -113,6 +113,9 @@ UNIT
 	systemctl daemon-reload
 	systemctl enable keel-node >/dev/null 2>&1
 	systemctl restart keel-node
+	# Lets the panel update the node; the sandboxed service cannot.
+	/usr/local/bin/keel-node agent enable-update >/dev/null ||
+		echo "could not set up updates from the panel; use 'agent update' here" >&2
 elif command -v rc-service >/dev/null 2>&1; then
 	cat >/etc/init.d/keel-node <<RC
 #!/sbin/openrc-run

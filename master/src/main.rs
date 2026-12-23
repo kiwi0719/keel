@@ -14,6 +14,7 @@ mod panel_cert;
 mod period;
 mod sub;
 mod sysinfo;
+mod update;
 mod util;
 mod ws;
 
@@ -345,6 +346,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/nodes/{id}/rules", put(api::set_rules))
         .route("/api/nodes/{id}/token", post(api::rotate_token))
         .route("/api/nodes/{id}/install", get(api::install_of))
+        .route("/api/nodes/{id}/update", post(api::update_program))
         .route("/api/exits", post(api::create_exit))
         .route("/api/exits/{id}", patch(api::update_exit).delete(api::delete_exit))
         .route("/api/users", post(api::create_user))
@@ -731,6 +733,12 @@ async fn main() {
                 n += 1;
                 if n % 6 == 0 {
                     app.sync();
+                    // Not in the first two minutes: every node must have had
+                    // time to reconnect and say how its last update went.
+                    if n > 24 {
+                        let app = app.clone();
+                        let _ = tokio::task::spawn_blocking(move || update::tick(&app)).await;
+                    }
                 }
                 if n % 17_280 == 1 {
                     let _ = db::prune(&app.db(), period::now());

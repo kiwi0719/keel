@@ -1,17 +1,13 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +21,7 @@ import (
 func agentMain(args []string) int {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	configPath := fs.String("c", "/etc/keel/node.json", "the service's config file; status.json is next to it")
+	stateDir := fs.String("state-dir", "/var/lib/keel", "the service's state directory")
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, `用法: agent [命令]
 
@@ -32,7 +29,8 @@ func agentMain(args []string) int {
   restart      重启节点服务
   start/stop   启动 / 停止节点服务
   logs [-f]    看最近的日志，-f 持续跟踪
-  update       从主控下载最新的节点程序并重启
+  update       从主控下载最新的节点程序，换上并重启；起不来就换回旧版
+  enable-update  让主控可以通知这台节点自动更新
   version      显示版本
 `)
 	}
@@ -45,7 +43,7 @@ func agentMain(args []string) int {
 		cmd, rest = rest[0], rest[1:]
 	}
 	switch cmd {
-	case "restart", "start", "stop", "update":
+	case "restart", "start", "stop", "update", "auto-update", "enable-update":
 		if os.Geteuid() != 0 {
 			fmt.Fprintln(os.Stderr, "错误: 需要 root，请用 sudo agent "+cmd)
 			return 1
@@ -63,7 +61,11 @@ func agentMain(args []string) int {
 	case "logs", "log":
 		err = agentLogs(rest)
 	case "update":
-		err = agentUpdate(*configPath, statusPath)
+		err = agentUpdate(*configPath, statusPath, *stateDir)
+	case "auto-update":
+		err = agentAutoUpdate(*configPath, statusPath, *stateDir)
+	case "enable-update":
+		err = agentEnableUpdate(*configPath, *stateDir)
 	case "version", "-v", "--version":
 		fmt.Println(version, buildTime())
 	case "help", "-h", "--help":
@@ -386,76 +388,4 @@ func humanBytes(n uint64) string {
 		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
 	}
 	return fmt.Sprintf("%d KB", n>>10)
-}
-
-// agentUpdate downloads keel-node from the master the service talks to,
-// checks that it runs, swaps it in and restarts the service.
-func agentUpdate(configPath, statusPath string) error {
-	s, err := readStatus(statusPath)
-	if err != nil || s.Master == nil || s.Master.URL == "" {
-		return errors.New("不知道主控地址（服务要先跑起来并连着主控）")
-	}
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	if resolved, err := filepath.EvalSymlinks(self); err == nil {
-		self = resolved
-	}
-	pin, err := parseFingerprint(s.Master.Fingerprint)
-	if err != nil {
-		return err
-	}
-	url := strings.TrimSuffix(s.Master.URL, "/") + "/dl/keel-node-linux-" + runtime.GOARCH
-	fmt.Println("下载", url)
-	// The service also accepts the key the master pushed in its config; a node
-	// installed with the old certificate's fingerprint needs that here too
-	// once the panel has a CA certificate.
-	n := &node{}
-	if config, err := loadConfig(configPath, false); err == nil {
-		n.config.Store(config)
-	}
-	client := &http.Client{Timeout: 5 * time.Minute, Transport: &http.Transport{
-		Proxy: http.ProxyFromEnvironment, TLSClientConfig: (&masterClient{pin: pin, node: n}).tlsConfig(),
-	}}
-	resp, err := client.Get(url)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("下载失败: HTTP %d", resp.StatusCode)
-	}
-	tmp := self + ".new"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(f, resp.Body)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, tmp, "agent", "version").Output()
-	if err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("下载的程序跑不起来: %w", err)
-	}
-	newVersion := strings.Fields(string(out))
-	if len(newVersion) > 0 && newVersion[0] == s.Version && !strings.Contains(s.Version, "dirty") {
-		os.Remove(tmp)
-		fmt.Println("已经是最新版本", s.Version)
-		return nil
-	}
-	if err = os.Rename(tmp, self); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	fmt.Printf("%s → %s，重启服务\n", s.Version, strings.TrimSpace(string(out)))
-	return serviceCtl("restart")
 }

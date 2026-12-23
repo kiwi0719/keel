@@ -515,9 +515,17 @@ fn state_value(app: &App, headers: &HeaderMap) -> Result<Value, Response> {
     let username = admin_user(&conn);
     let public_page = db::get_setting(&conn, "public_page").ok().flatten().is_some_and(|v| v == "1");
     let panel_acme = db::get_setting(&conn, "panel_acme").ok().flatten().is_some_and(|v| v == "1");
+    let node_update = crate::update::mode(&conn);
     drop(conn);
+    let release = crate::update::release(&app.dist);
     let live = app.live();
-    let (nodes, online, month_total) = node_values(&w, &live, &months, &targets);
+    let (mut nodes, online, month_total) = node_values(&w, &live, &months, &targets);
+    if let Some(r) = &release {
+        for n in &mut nodes {
+            let view = live.nodes.get(&n["id"].as_i64().unwrap_or(0)).and_then(|l| crate::update::view(l, r, ts));
+            n["update"] = json!(view);
+        }
+    }
     // Open connections per counter, summed over the nodes once.
     let mut conns: HashMap<&str, i64> = HashMap::new();
     for l in live.nodes.values() {
@@ -587,6 +595,8 @@ fn state_value(app: &App, headers: &HeaderMap) -> Result<Value, Response> {
             "username": username,
             "panel_url": panel_url,
             "public_page": public_page,
+            "node_update": node_update,
+            "node_release": release.map(|r| r.version),
             "panel_acme": panel_acme,
             "panel_acme_available": app.panel_tls.is_some(),
             "panel_cert": crate::panel_cert::status(),
@@ -820,6 +830,12 @@ pub async fn install_of(State(app): State<Arc<App>>, headers: HeaderMap, Path(id
     ok(json!({"install": install_command(&app, &base, &token)}))
 }
 
+/// Asks a node to update its program now.
+pub async fn update_program(State(app): State<Arc<App>>, Path(id): Path<i64>) -> ApiResult {
+    tokio::task::spawn_blocking(move || crate::update::ask(&app, id)).await.map_err(internal)?.map_err(bad)?;
+    ok(json!({"ok": true}))
+}
+
 pub async fn delete_node(State(app): State<Arc<App>>, Path(id): Path<i64>) -> ApiResult {
     {
         let mut conn = app.db();
@@ -1047,7 +1063,7 @@ fn apply_user_fields(conn: &Connection, id: i64, b: &Map<String, Value>, tz: i64
     Ok(())
 }
 
-fn tz_of(conn: &Connection) -> i64 {
+pub fn tz_of(conn: &Connection) -> i64 {
     db::get_setting(conn, "tz_offset").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(480)
 }
 
@@ -1211,6 +1227,10 @@ pub async fn update_settings(State(app): State<Arc<App>>, headers: HeaderMap, Js
         }
         if let Some(v) = b.get("panel_acme") {
             db::set_setting(&conn, "panel_acme", if bool_field(v)? { "1" } else { "0" }).map_err(internal)?;
+        }
+        if let Some(v) = b.get("node_update") {
+            let m = v.as_str().filter(|m| crate::update::MODES.contains(m)).ok_or_else(|| bad("节点更新方式不对"))?;
+            db::set_setting(&conn, "node_update", m).map_err(internal)?;
         }
         if let Some(v) = b.get("public_page") {
             db::set_setting(&conn, "public_page", if bool_field(v)? { "1" } else { "0" }).map_err(internal)?;

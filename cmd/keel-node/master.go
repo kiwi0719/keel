@@ -63,6 +63,10 @@ type masterClient struct {
 	delta    atomic.Bool
 	sent     map[string]UserUsage
 	lastFull time.Time
+	// updates starts program updates; updateSent is what this connection
+	// last reported about them.
+	updates    *updateLink
+	updateSent *UpdateState
 }
 
 // fullReportInterval: even when sending changes only, every user is
@@ -120,6 +124,9 @@ type reportMessage struct {
 	Probes []ProbeResult `json:"probes,omitempty"`
 	// DestProbes: the REALITY dest candidates' latest round, once.
 	DestProbes []ProbeResult `json:"dest_probes,omitempty"`
+	// Update: whether the node can update itself and how the last update
+	// ended; omitted while unchanged.
+	Update *UpdateState `json:"update,omitempty"`
 }
 
 type appliedMessage struct {
@@ -139,6 +146,8 @@ type incomingMessage struct {
 	Users map[string][2]int64 `json:"users"`
 	ID    int64               `json:"id"`    // acme_dns_done
 	Error string              `json:"error"` // acme_dns_done
+	// update: the version the master has.
+	Version string `json:"version"`
 }
 
 func (m *masterClient) run(ctx context.Context) {
@@ -187,6 +196,7 @@ func (m *masterClient) session(ctx context.Context) error {
 	m.delta.Store(false)
 	m.sent, m.lastFull = nil, time.Time{} // a new connection starts with a full report
 	m.destSent = 0
+	m.updateSent = nil
 	dialCtx, dialCancel := context.WithTimeout(ctx, 15*time.Second)
 	transport := &http.Transport{Proxy: nil, TLSClientConfig: m.tlsConfig()}
 	conn, resp, err := websocket.Dial(dialCtx, m.url, &websocket.DialOptions{
@@ -225,7 +235,7 @@ func (m *masterClient) session(ctx context.Context) error {
 	if err = send(helloMessage{
 		Type: "hello", NodeVersion: version, Protocols: strings.Split(builtProtocols(), ","),
 		Hostname: hostname, OS: runtime.GOOS, Arch: runtime.GOARCH, ConfigRev: m.node.rev(),
-		Features: []string{"spki_pin", "usage_msg"},
+		Features: []string{"spki_pin", "usage_msg", "update"},
 	}); err != nil {
 		return err
 	}
@@ -281,6 +291,11 @@ func (m *masterClient) readLoop(ctx context.Context, conn *websocket.Conn, send 
 			<-result
 		case "acme_dns_done":
 			masterDNS.done(msg.ID, msg.Error)
+		case "update":
+			log.Printf("master: asked to update to %q", msg.Version)
+			if err = m.updates.request(msg.Version); err != nil {
+				log.Print("update: ", err)
+			}
 		default:
 			if verbose {
 				log.Print("master: ignoring message type ", msg.Type)
@@ -334,6 +349,10 @@ func (m *masterClient) report() reportMessage {
 	}
 	m.destSent = newest
 	users, full := m.reportUsers(time.Now())
+	var update *UpdateState
+	if state := m.updates.state(); m.updateSent == nil || *m.updateSent != state {
+		update, m.updateSent = &state, &state
+	}
 	return reportMessage{
 		Type:       "report",
 		TS:         time.Now().Unix(),
@@ -345,6 +364,7 @@ func (m *masterClient) report() reportMessage {
 		Certs:      certStatuses(),
 		Probes:     probes,
 		DestProbes: destProbes,
+		Update:     update,
 	}
 }
 

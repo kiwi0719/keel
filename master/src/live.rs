@@ -104,6 +104,17 @@ pub struct Report {
     /// The REALITY dest candidates' latest round, in the first report after
     /// it (and again after a reconnect).
     pub dest_probes: Vec<ProbeReport>,
+    /// Sent first on a connection and then when it changes.
+    pub update: Option<UpdateReport>,
+}
+
+/// Whether a node can update itself, and how its last update ended.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct UpdateReport {
+    pub ready: bool,
+    pub version: String,
+    pub error: String,
 }
 
 /// A REALITY dest candidate (host:port) as the node last timed it; shown to
@@ -198,6 +209,9 @@ pub struct NodeLive {
     /// Each user's (used_base, used_self) as this connection last sent them,
     /// for a node that takes usage messages.
     pub sent_usage: HashMap<String, (i64, i64)>,
+    pub update: Option<UpdateReport>,
+    /// The version it was last asked to update to, and when.
+    pub asked: Option<(String, i64)>,
 }
 
 impl NodeLive {

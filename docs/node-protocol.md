@@ -27,12 +27,12 @@ keel-node -master https://panel.example:8443 -token <节点令牌> \
 
 ```json
 {"type":"hello","node_version":"v0.3.0","protocols":["anytls","vless","ss2022"],
- "hostname":"jp-1","os":"linux","arch":"amd64","config_rev":12,"features":["spki_pin","usage_msg"]}
+ "hostname":"jp-1","os":"linux","arch":"amd64","config_rev":12,"features":["spki_pin","usage_msg","update"]}
 ```
 
 - `protocols`：这个二进制编进了哪些协议。主控别给节点下发它没有的协议，否则整份配置会被拒。
 - `config_rev`：节点当前在用的配置版本，没有配置时是 0。和主控的最新版本不一样就下发一次。
-- `features`：节点支持的可选功能，主控只对声明了的节点用。`spki_pin`：接受配置里的 `master_spki`；`usage_msg`：接受 `usage` 消息。老节点没有这个字段，按都不支持处理。
+- `features`：节点支持的可选功能，主控只对声明了的节点用。`spki_pin`：接受配置里的 `master_spki`；`usage_msg`：接受 `usage` 消息；`update`：接受 `update` 消息，并在 `report` 里带 `update`。老节点没有这个字段，按都不支持处理。
 
 ### 主控 → 节点：`config`
 
@@ -55,6 +55,20 @@ keel-node -master https://panel.example:8443 -token <节点令牌> \
 - 只对 `rev` 那一版配置生效，节点当前在用的不是这一版就丢掉。配置里没有的用户忽略；`used_self` 照旧只会把计数往上抬。节点不回 `applied`。
 - 每次连上后，主控先把所有用户的数字发一遍（它不知道节点手里是哪一份），之后只发变化。
 - 节点把收到的 `used_base` 记进用量文件。重启后缓存的如果还是这一版配置，就用记下的数字，主控连不上时也按最新的用量卡额度；收到主控的新配置后清掉。
+
+### 主控 → 节点：`update`
+
+```json
+{"type":"update","version":"9c9cfcb"}
+```
+
+主控的 `dist/` 里有签过名的新版本时，请节点更新自己的程序。`version` 只用来对上结果：节点自己从主控下载 `/dl/keel-node-release.json`，用编进程序的公钥验签，只装比现在新的版本。结果在 `report` 的 `update` 里报：
+
+```json
+"update":{"ready":true,"version":"9c9cfcb","error":"","at":1798000000}
+```
+
+`ready` 表示这台能自动更新；`version`、`error`、`at` 是上次更新的目标、失败原因（成功为空）和时间。每次连上后的第一个 `report` 带它，之后变了才带。
 
 ### 节点 → 主控：`applied`
 

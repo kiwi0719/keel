@@ -713,6 +713,34 @@ function certLine(n) {
   return `<div class="full small" style="margin:-4px 0 4px">${text} <span class="muted">· ${how}</span></div>`;
 }
 
+// The node's program against the release on the master.
+const ENABLE_UPDATE = 'agent update && agent enable-update';
+function updateLine(n) {
+  const u = n.update, to = esc(S.data.settings.node_release || '');
+  if (!u) return '';
+  const btn = label => n.online ? `<button type="button" class="btn small" data-act="node-update" data-id="${n.id}">${label}</button>` : '';
+  const [text, action] = {
+    waiting: [`可更新到 ${to}`, btn('更新')],
+    asked: [`正在更新到 ${to}，会断线几秒`, ''],
+    failed: [`<span style="color:${C.danger}">更新到 ${to} 失败：${esc(u.error)}</span>`, btn('重试')],
+    manual: [`有新版 ${to}，这台还不能自动更新，先在节点上用 root 运行一次 <span class="mono">${ENABLE_UPDATE}</span>`, '']
+  }[u.stage];
+  return `<div class="small" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px 12px"><span style="overflow-wrap:anywhere">${text}</span>${action}</div>`;
+}
+
+const UPDATE_MODES = [['auto', '自动'], ['night', '仅凌晨'], ['manual', '手动']];
+function updateSettings(st) {
+  const count = {};
+  for (const n of S.data.nodes) if (n.version) count[n.version] = (count[n.version] || 0) + 1;
+  const versions = Object.keys(count).map(v => `${esc(v)} × ${count[v]}`).join('，');
+  const failed = S.data.nodes.filter(n => n.update && n.update.stage === 'failed').map(n => esc(nm(n)));
+  return `<section class="sec"><h3>节点程序更新</h3>
+      <div class="seg" role="group" aria-label="节点程序更新">${UPDATE_MODES.map(([v, label]) => `<button type="button" data-act="update-mode" data-v="${v}" aria-pressed="${st.node_update === v}">${label}</button>`).join('')}</div>
+      <input type="hidden" name="node_update" value="${esc(st.node_update)}">
+      <p class="small muted" style="margin:0">${st.node_release ? `主控上的版本 ${esc(st.node_release)}` : '主控上还没有签过名的节点程序'}${versions ? `，节点现在是 ${versions}` : ''}。先更新一台，稳定 10 分钟后再逐台更新其余的；更新时那台会断线几秒。新程序起不来会自动换回旧版，并停下等你处理。凌晨指 3–6 点。</p>
+      ${failed.length ? `<p class="err" style="margin:0">更新失败，已停下：${failed.join('、')}。点开节点看原因。</p>` : ''}</section>`;
+}
+
 function nodeDrawer(d) {
   const n = node(d.id);
   if (!n) return null;
@@ -800,6 +828,7 @@ function nodeDrawer(d) {
           <button type="button" class="btn small" data-act="token" data-id="${n.id}">换令牌</button>
         </span>
       </div>
+      ${updateLine(n)}
     </section>`;
   return {
     title: nm(n),
@@ -964,6 +993,7 @@ function settingsDrawer() {
         <p class="small muted" style="margin:0">默认是上海三网（Zstatic 公开的 TCPing 节点，地址由对方自动更新）。换省份就把 sh 改成对应代号。节点每 30 秒对每个目标 TCP 连 10 次，算延迟、波动和重传。留空就不测。</p></section>
       ${st.panel_acme_available ? `<section class="sec"><h3>面板证书</h3><div class="fields"><div class="field">向 Let's Encrypt 申请面板证书${sw('panel_acme', st.panel_acme, '自动申请面板证书')}</div></div>
         <p class="small muted" style="margin:0">要先在下面填好 https:// 开头的面板域名。有 Cloudflare 令牌就用 DNS 验证，否则要能从外面访问本机 80 端口。证书沿用主控原来的密钥，节点不用重装，但要先把每个节点升级（agent update），全部升级后才会申请。${st.panel_cert ? (st.panel_cert.error ? `<br><b>${esc(st.panel_cert.error)}</b>` : (st.panel_cert.not_after ? `<br>已签发 ${esc(st.panel_cert.domain)}，${new Date(st.panel_cert.not_after * 1000).toISOString().slice(0, 10)} 到期，自动续期。` : '')) : ''}</p></section>` : ''}
+      ${updateSettings(st)}
       <section class="sec"><h3>公开探针页</h3><div class="fields"><div class="field">在 / 显示节点状态（不用登录）${sw('public_page', st.public_page, '公开探针页')}</div></div>
         <p class="small muted" style="margin:0">打开后任何人都能看到节点名字、在线状态和流量，也能由此认出这是 keel 面板。关着时 / 返回 404。</p></section>
       <section class="sec"><h3>面板地址</h3><div class="fields">${field('节点和订阅用的地址', 'panel_url', st.panel_url || '', { full: true, placeholder: st.base_url })}</div>
@@ -1035,6 +1065,16 @@ const actions = {
     const h = Math.max(-12, Math.min(14, Math.round(+inp.value / 60) + +el.dataset.d));
     inp.value = h * 60;
     document.getElementById('tz-label').textContent = tzLabel(h);
+  },
+  'update-mode'(el) {
+    document.querySelector('#drawer-form [name="node_update"]').value = el.dataset.v;
+    for (const b of el.parentNode.children) b.setAttribute('aria-pressed', b === el);
+  },
+  async 'node-update'(el) {
+    const n = node(+el.dataset.id);
+    if (!confirm(`现在更新 ${nm(n)}？它会断线几秒。`)) return;
+    try { await api('POST', `/api/nodes/${n.id}/update`); flash(`已通知 ${nm(n)} 更新。`); await refresh({ draw: false }); renderDrawer(); render(); }
+    catch (e) { drawerError(e.message); }
   },
   close() { closeDrawer(); },
   pick(el) {
@@ -1281,6 +1321,7 @@ const actions = {
     body.acme_email = (f.acme_email || '').trim();
     body.panel_url = (f.panel_url || '').trim();
     body.public_page = f.public_page === '1';
+    body.node_update = f.node_update;
     if (st.panel_acme_available) body.panel_acme = f.panel_acme === '1';
     if (f.cf_token) body.cf_token = f.cf_token.trim();
     body.username = f.username.trim(); body.current_password = f.current_password;

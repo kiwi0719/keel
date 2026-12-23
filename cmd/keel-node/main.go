@@ -100,7 +100,7 @@ func main() {
 		if *token == "" {
 			log.Fatal("-master needs -token or KEEL_TOKEN")
 		}
-		client := &masterClient{url: wsURL, token: *token, pin: pin, node: n, configs: masterConfigs}
+		client := &masterClient{url: wsURL, token: *token, pin: pin, node: n, configs: masterConfigs, updates: &updateLink{filepath.Dir(*statePath), *configPath}}
 		go client.run(ctx)
 	}
 

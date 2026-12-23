@@ -67,7 +67,20 @@ keel-node  1a2b3c4 （2026-10-22 21:08 提交）
 三网 电信 38 ms   联通 45 ms   移动 61 ms
 ```
 
-`agent restart` / `start` / `stop` 管服务，`agent logs`（`-f` 持续看）看日志，`agent update` 从主控下载最新的节点程序、确认能跑后替换并重启，`agent version` 看版本。版本号就是构建时的 git 提交号，也会上报给主控。状态来自节点每 5 秒写一次的 `/etc/keel/status.json`（不含密码和令牌）。
+`agent restart` / `start` / `stop` 管服务，`agent logs`（`-f` 持续看）看日志，`agent update` 从主控下载最新的节点程序、验过签名后换上并重启，起不来就换回旧版（见下面的[更新节点程序](#更新节点程序)），`agent version` 看版本。版本号就是构建时的 git 提交号，也会上报给主控。状态来自节点每 5 秒写一次的 `/etc/keel/status.json`（不含密码和令牌）。
+
+#### 更新节点程序
+
+节点只装用发布私钥签过名、而且比现在新的程序。私钥留在自己电脑上，不放主控也不进仓库，所以主控被人拿下也不能往节点上装别的程序。
+
+```sh
+go run ./cmd/keel-release keygen -key ~/.config/keel/release.key   # 只做一次；把打印的公钥填进 cmd/keel-node/update.go 的 releaseKey
+make release                                                      # 从最后一次提交编出并签名，结果在 bin/release/
+```
+
+把 `bin/release/` 里的文件放进主控数据目录的 `dist/`：先放两个程序，最后放 `keel-node-release.json`。之后主控按面板「设置 → 节点程序更新」的方式通知节点：自动、仅凌晨（3–6 点）或手动。先更新一台，稳定 10 分钟后再逐台更新其余的。每台换上新程序后，20 秒内没起来，或 90 秒内没连回主控、原来的入站没全起来，就换回旧版，面板显示原因，其余节点也先不更新。更新会重启节点进程，连接断几秒。
+
+systemd 的节点服务自己改不了 `/usr/local/bin`，更新由另一个单元 `keel-node-update` 做，安装命令会装好它。更早装的节点用 root 运行一次 `agent update && agent enable-update` 就行。私钥丢了就只能换一把新的，再到每台节点上重跑安装命令。
 
 配置格式见 [examples/entry.json](examples/entry.json)（入口）和 [examples/exit.json](examples/exit.json)（出口）。
 

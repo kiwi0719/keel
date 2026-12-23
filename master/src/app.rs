@@ -344,6 +344,11 @@ impl App {
             l.sent_hash.clear();
         }
         l.hello = hello;
+        // What it said before stands until its first report; a program from
+        // before updates says nothing.
+        if !l.hello.features.iter().any(|f| f == "update") {
+            l.update = None;
+        }
         moved
     }
 
@@ -396,6 +401,13 @@ impl App {
             })
             .collect();
         l.record_probes(&report, ts);
+        if let Some(u) = &report.update {
+            l.update = Some(crate::live::UpdateReport {
+                ready: u.ready,
+                version: u.version.chars().take(64).collect(),
+                error: u.error.chars().take(500).collect(),
+            });
+        }
         if report.config_rev > 0 {
             l.applied_rev = report.config_rev;
         }
