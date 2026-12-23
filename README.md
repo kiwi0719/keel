@@ -76,6 +76,7 @@ keel-node  1a2b3c4 （2026-10-22 21:08 提交）
 - `quota_bytes` 按上行加下行算，超额后 0.25 秒内断开并拒绝新连接；`expire_at` 是 unix 秒数。`period` 一变，这个用户的计数就从零开始（每月重置就靠主控下发新的 period）。
 - 计数每 10 秒和退出时写入 `-state` 文件，重启后同一 period 的计数接着算；`kill -USR1` 立刻写一次。
 - 删除用户会断开他所有正在用的连接。
+- UDP 的接收缓冲最大用到 4 MB，免得小机器在 QUIC 突发时丢包。系统上限 `net.core.rmem_max` 一般只有 208 KB，安装命令会把它调到 4 MB（写进 `/etc/sysctl.d/90-keel-node.conf`）；更早装的节点启动时会在日志里提醒，重跑一次面板上的安装命令即可。
 - `outbounds` 里定义出口：`ss2022`（连出口节点，`password` 写 `出口password:入口的ss_key`；`method` 也可以是 aes-128/256-gcm、chacha20-ietf-poly1305 这类普通加密，连第三方 SS，`password` 就是普通密码；`udp_over_tcp` 让 UDP 走 TCP 连接，适合入口到出口之间 UDP 不稳的线路）、`socks`（比如本机 sslocal 走家宽落地）和 `vless`（第三方 VLESS 上游，明文 TCP、不带 TLS，只填 `server` 和 `uuid`，UDP 走 XUDP）。`direct` 是内置的直连。
 - `route.rules` 从上往下匹配，第一条命中的规则决定出口，都没命中走 `route.final`（默认 `direct`）。规则的 `outbound` 和 `final` 可以写成有顺序的列表，比如 `["us1", "us2"]`：节点定时经每个出口发一个 HTTP 请求检测，排在前面的出口挂了就自动用下一个，恢复后切回来（细节见 [docs/node-protocol.md](docs/node-protocol.md#出口回退)）。每条规则用 `file`（名单文件，改了自动重新加载）或 `domains`（直接写在配置里）。`route.ipv4_only` 就是原来的 `-4`。用户经直连出站只能访问公网地址，回环、内网、链路本地（含云厂商元数据 169.254.169.254）和 100.64.0.0/10 一律拒绝，免得用户借节点摸到本机服务或背后的局域网；确实要放行时设 `route.allow_private: true`。
 - 名单格式，每行一条，`#` 后面是注释：`example.com` 匹配它和所有子域名，`=api.example.com` 只匹配这一个，`~emby` 匹配包含这个词的域名，`91.108.4.0/22` 或单个 IP 匹配目标 IP。原来的 `direct.list` 可以直接用。
@@ -91,7 +92,7 @@ BIN=/path/to/clients test/compat/chain.sh    # 入口 → 两个出口的分流�
 PEBBLE_DIR=... PEBBLE_SRC=... go test -tags anytls -run ACME ./cmd/keel-node   # 用 Let's Encrypt 的测试 CA（pebble）走三种验证方式，见 acme_test.go
 ```
 
-`BIN` 目录里放客户端程序：`xray-<版本>`（可以放多个版本）、`mihomo`、`sing-box`。测试全部在本机回环上跑，不连外网，也不碰任何真实服务器。兼容性测试里每个用例都会：
+`BIN` 目录里放客户端程序：`xray-<版本>`（可以放多个版本，要 25.10.15 或更新）、`mihomo`、`sing-box`。测试全部在本机回环上跑，不连外网，也不碰任何真实服务器。兼容性测试里每个用例都会：
 
 - 经代理下载 100 MB 文件（HTTP 和 HTTPS 各一次，HTTPS 是为了让 Vision 进入直连模式），校验 sha256；
 - 经代理往返 UDP（Vision 走 XUDP，AnyTLS 走 UDP over TCP，SS 2022 走原生 UDP）；

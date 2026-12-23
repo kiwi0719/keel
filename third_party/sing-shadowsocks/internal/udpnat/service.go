@@ -1,6 +1,7 @@
 // Package udpnat is a copy of github.com/sagernet/sing/common/udpnat
 // (sing v0.8.12) that drops a packet when its session's queue is full
-// instead of blocking the caller. See MODIFICATIONS.md.
+// instead of blocking the caller, and whose queue is bounded by memory, not
+// by a number of packets. See MODIFICATIONS.md.
 package udpnat
 
 import (
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -29,6 +31,7 @@ type Handler interface {
 
 type Service[K comparable] struct {
 	nat       *cache.LruCache[K, *conn]
+	queued    atomic.Int64 // memory of the packets waiting in all sessions
 	handler   Handler
 	handlerEx N.UDPConnectionHandlerEx
 }
@@ -106,7 +109,7 @@ func (s *Service[T]) NewContextPacket(ctx context.Context, key T, buffer *buf.Bu
 func (s *Service[T]) NewContextPacketEx(ctx context.Context, key T, buffer *buf.Buffer, source M.Socksaddr, destination M.Socksaddr, init func(natConn N.PacketConn) (context.Context, N.PacketWriter)) {
 	c, loaded := s.nat.LoadOrStore(key, func() *conn {
 		c := &conn{
-			data:         make(chan packet, 64),
+			data:         newQueue(&s.queued),
 			localAddr:    source,
 			remoteAddr:   destination,
 			readDeadline: pipe.MakeDeadline(),
@@ -142,17 +145,10 @@ func (s *Service[T]) NewContextPacketEx(ctx context.Context, key T, buffer *buf.
 		}
 		return
 	}
-	select {
-	case c.data <- packet{
-		data:        buffer,
-		destination: destination,
-	}:
-	default:
-		// The session is not keeping up (its handler may be dialing or
-		// resolving). Drop the packet: blocking here would stop the one
-		// goroutine that receives packets for every session.
-		buffer.Release()
-	}
+	// Dropped when the session is not keeping up (its handler may be dialing
+	// or resolving): blocking here would stop the one goroutine that receives
+	// packets for every session.
+	c.data.push(packet{data: buffer, destination: destination})
 }
 
 // Push hands a packet to key's session if it has one still open and reports
@@ -163,11 +159,7 @@ func (s *Service[T]) Push(key T, buffer *buf.Buffer, destination M.Socksaddr) bo
 	if !loaded || common.Done(c.ctx) {
 		return false
 	}
-	select {
-	case c.data <- packet{data: buffer, destination: destination}:
-	default:
-		buffer.Release() // as in NewContextPacketEx
-	}
+	c.data.push(packet{data: buffer, destination: destination})
 	return true
 }
 
@@ -181,7 +173,7 @@ var _ N.PacketConn = (*conn)(nil)
 type conn struct {
 	ctx             context.Context
 	cancel          context.CancelCauseFunc
-	data            chan packet
+	data            queue
 	localAddr       M.Socksaddr
 	remoteAddr      M.Socksaddr
 	source          N.PacketWriter
@@ -190,15 +182,28 @@ type conn struct {
 }
 
 func (c *conn) ReadPacket(buffer *buf.Buffer) (addr M.Socksaddr, err error) {
-	select {
-	case p := <-c.data:
-		_, err = buffer.ReadOnceFrom(p.data)
-		p.data.Release()
-		return p.destination, err
-	case <-c.ctx.Done():
-		return M.Socksaddr{}, io.ErrClosedPipe
-	case <-c.readDeadline.Wait():
-		return M.Socksaddr{}, os.ErrDeadlineExceeded
+	p, err := c.next()
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	_, err = buffer.ReadOnceFrom(p.data)
+	p.data.Release()
+	return p.destination, err
+}
+
+// next waits for the session's next packet.
+func (c *conn) next() (packet, error) {
+	for {
+		if p, ok := c.data.pop(); ok {
+			return p, nil
+		}
+		select {
+		case <-c.data.readable:
+		case <-c.ctx.Done():
+			return packet{}, io.ErrClosedPipe
+		case <-c.readDeadline.Wait():
+			return packet{}, os.ErrDeadlineExceeded
+		}
 	}
 }
 
@@ -212,6 +217,7 @@ func (c *conn) Close() error {
 	default:
 		c.cancel(net.ErrClosed)
 	}
+	c.data.close()
 	if sourceCloser, sourceIsCloser := c.source.(io.Closer); sourceIsCloser {
 		return sourceCloser.Close()
 	}

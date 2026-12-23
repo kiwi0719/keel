@@ -16,14 +16,25 @@ import (
 
 // Data the session's receive loop has read for a stream but its reader has
 // not taken yet is kept up to these limits: per stream, per session and for
-// the whole process. Past them the receive loop waits, as it did for every
-// frame before: AnyTLS has no flow control, so the alternatives would be
-// dropping data or holding any amount of it.
+// the whole process (and per user, see Session.LimitUser). Past them the
+// receive loop waits, as it did for every frame before: AnyTLS has no flow
+// control, so the alternatives would be dropping data or holding any amount
+// of it.
 var (
 	StreamBuffer  = 64 << 10
 	SessionBuffer = 256 << 10
 	TotalBuffer   = 32 << 20
+	// UserShare is what one user's sessions may always hold, however much
+	// the others do: without it, uploads one user left stuck filled
+	// TotalBuffer and stopped everyone's.
+	UserShare = 1 << 20
 )
+
+// queueOverhead is what a queued frame takes besides its data: the smallest
+// pooled buffer is 64 bytes, and the Buffer and its place in the queue come on
+// top. It counts towards the limits, or one-byte frames would hold far more
+// than they allow.
+const queueOverhead = 128
 
 // queuedBytes is the unread data of every stream in the process.
 var queuedBytes atomic.Int64
@@ -81,11 +92,43 @@ func fits(have int64, n int, limit int) bool {
 	return have == 0 || have+int64(n) <= int64(limit)
 }
 
+// hasRoom reports whether the session may queue n more bytes. One that has
+// nothing queued always may, a frame at a time, whatever its user and the
+// process hold: its own reader is keeping up.
+func (s *Session) hasRoom(n int) bool {
+	queued := s.queued.Load()
+	if queued == 0 {
+		return true
+	}
+	if !fits(queued, n, SessionBuffer) {
+		return false
+	}
+	if s.userQueued != nil {
+		user := s.userQueued.Load() + int64(n)
+		if user <= int64(UserShare) {
+			return true
+		}
+		if user > s.userLimit {
+			return false
+		}
+	}
+	return fits(queuedBytes.Load(), n, TotalBuffer)
+}
+
+// addQueued counts n more unread bytes of the session's streams, or fewer.
+func (s *Session) addQueued(n int) {
+	s.queued.Add(int64(n))
+	if s.userQueued != nil {
+		s.userQueued.Add(int64(n))
+	}
+	queuedBytes.Add(int64(n))
+}
+
 // push hands a buffer the receive loop read for this stream to its reader,
-// waiting while the stream, the session or the process holds as much
-// unread data as allowed. The session reads nothing meanwhile.
+// waiting while the stream, the session, the user or the process holds as
+// much unread data as allowed. The session reads nothing meanwhile.
 func (s *Stream) push(b *buf.Buffer) {
-	n := b.Len()
+	n := b.Len() + queueOverhead
 	for {
 		s.mu.Lock()
 		if s.closed {
@@ -93,11 +136,10 @@ func (s *Stream) push(b *buf.Buffer) {
 			b.Release()
 			return
 		}
-		if fits(int64(s.queued), n, StreamBuffer) && fits(s.sess.queued.Load(), n, SessionBuffer) && fits(queuedBytes.Load(), n, TotalBuffer) {
+		if fits(int64(s.queued), n, StreamBuffer) && s.sess.hasRoom(n) {
 			s.queue = append(s.queue, b)
 			s.queued += n
-			s.sess.queued.Add(int64(n))
-			queuedBytes.Add(int64(n))
+			s.sess.addQueued(n)
 			s.mu.Unlock()
 			signal(s.readable)
 			return
@@ -109,16 +151,16 @@ func (s *Stream) push(b *buf.Buffer) {
 		case <-s.sess.die:
 			b.Release()
 			return
-		case <-time.After(10 * time.Millisecond): // other sessions free the process-wide room
+		case <-time.After(10 * time.Millisecond): // other sessions free the shared room
 		}
 	}
 }
 
-// taken accounts for n queued bytes the reader took, with s.mu held.
+// taken accounts for n queued bytes the reader took (queueOverhead included
+// with a frame's last ones), with s.mu held.
 func (s *Stream) taken(n int) {
 	s.queued -= n
-	s.sess.queued.Add(int64(-n))
-	queuedBytes.Add(int64(-n))
+	s.sess.addQueued(-n)
 	signal(s.space)
 	signal(s.sess.space)
 }
@@ -158,12 +200,14 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 	}
 	head := s.queue[0]
 	n, _ = head.Read(b)
+	took := n
 	if head.IsEmpty() {
 		head.Release()
 		s.queue[0] = nil
 		s.queue = s.queue[1:]
+		took += queueOverhead
 	}
-	s.taken(n)
+	s.taken(took)
 	s.mu.Unlock()
 	return n, nil
 }
@@ -182,7 +226,7 @@ func (s *Stream) WaitReadBuffer() (*buf.Buffer, error) {
 	head := s.queue[0]
 	s.queue[0] = nil
 	s.queue = s.queue[1:]
-	s.taken(head.Len())
+	s.taken(head.Len() + queueOverhead)
 	s.mu.Unlock()
 	return s.readWait.Copy(head), nil
 }

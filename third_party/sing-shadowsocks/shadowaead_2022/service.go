@@ -459,6 +459,7 @@ process:
 		buffer.Truncate(buffer.Len() - shadowaead.Overhead)
 	}
 
+	newest := packetId > session.window.last
 	session.window.Add(packetId)
 
 	var headerType byte
@@ -497,9 +498,10 @@ process:
 	}
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
+	session.setReply(conn, metadata.Source, newest)
 	if !s.udpNat.Push(sessionId, buffer, destination) {
-		s.udpNat.NewPacket(ctx, sessionId, buffer, metadata, func(natConn N.PacketConn) N.PacketWriter {
-			return &serverPacketWriter{s, conn, natConn, session, s.udpBlockCipher, M.SocksaddrFromNet(natConn.LocalAddr())}
+		s.udpNat.NewPacket(ctx, sessionId, buffer, metadata, func(N.PacketConn) N.PacketWriter {
+			return &serverPacketWriter{s, session, s.udpBlockCipher}
 		})
 	}
 	return nil
@@ -511,11 +513,8 @@ func (s *Service) NewError(ctx context.Context, err error) {
 
 type serverPacketWriter struct {
 	*Service
-	source         N.PacketConn
-	nat            N.PacketConn
 	session        *serverUDPSession
 	udpBlockCipher cipher.Block
-	natAddr        M.Socksaddr // nat's local address, worked out once
 }
 
 // readUint64 and readUint16 take a big-endian value off the front of the
@@ -554,6 +553,7 @@ func (w *serverPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socks
 	hdrLen += 2  // padding length
 	hdrLen += paddingLen
 	hdrLen += M.SocksaddrSerializer.AddrPortLen(destination)
+	buffer = withRoom(buffer, hdrLen)
 	header := buffer.ExtendHeader(hdrLen)
 
 	var dataIndex int
@@ -592,7 +592,8 @@ func (w *serverPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socks
 		buffer.Extend(shadowaead.Overhead)
 		w.udpBlockCipher.Encrypt(packetHeader, packetHeader)
 	}
-	return w.source.WritePacket(buffer, w.natAddr)
+	reply := w.session.reply.Load()
+	return reply.conn.WritePacket(buffer, reply.addr)
 }
 
 func (w *serverPacketWriter) FrontHeadroom() int {
@@ -615,7 +616,7 @@ func (w *serverPacketWriter) RearHeadroom() int {
 }
 
 func (w *serverPacketWriter) Upstream() any {
-	return w.source
+	return w.session.reply.Load().conn
 }
 
 type serverUDPSession struct {
@@ -626,6 +627,25 @@ type serverUDPSession struct {
 	remoteCipher    cipher.AEAD
 	window          SlidingWindow
 	rng             io.Reader
+	reply           atomic.Pointer[replyTo]
+}
+
+// replyTo is where a session's replies go: the client's address, and the conn
+// the packet from it came with.
+type replyTo struct {
+	conn N.PacketConn
+	addr M.Socksaddr
+}
+
+// setReply points the session's replies at where an authenticated packet came
+// from: a phone changing networks, or a NAT giving it another port, keeps its
+// session. Only the newest packet counts, or one from the old address arriving
+// late would point them back.
+func (s *serverUDPSession) setReply(conn N.PacketConn, addr M.Socksaddr, newest bool) {
+	reply := s.reply.Load()
+	if reply == nil || newest && (reply.addr != addr || reply.conn != conn) {
+		s.reply.Store(&replyTo{conn, addr})
+	}
 }
 
 func (s *serverUDPSession) nextPacketId() uint64 {

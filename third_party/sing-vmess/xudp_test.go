@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"runtime/debug"
 	"testing"
 
 	"github.com/sagernet/sing/common/buf"
@@ -47,5 +48,32 @@ func TestXUDPConnReadsFrames(t *testing.T) {
 	}
 	if _, _, err := read(); err != io.EOF {
 		t.Fatalf("after the end: %v", err)
+	}
+}
+
+// keepAlives is a connection sending keep-alive frames without end, but for
+// one packet after n bytes of them.
+type keepAlives struct {
+	net.Conn
+	n int
+}
+
+func (c *keepAlives) Read(p []byte) (int, error) {
+	if c.n <= 0 {
+		return copy(p, muxFrame(0, StatusKeep, OptionData, 0, M.Socksaddr{}, []byte("done"))), nil
+	}
+	frame := muxFrame(0, StatusKeepAlive, 0, 0, M.Socksaddr{}, nil)
+	n := copy(p, bytes.Repeat(frame, len(p)/len(frame)))
+	c.n -= n
+	return n, nil
+}
+
+func TestXUDPFramesWithoutDataTakeNoStack(t *testing.T) {
+	defer debug.SetMaxStack(debug.SetMaxStack(1 << 20)) // past it the process dies
+	conn := NewXUDPConn(&keepAlives{n: 4 << 20}, muxTarget)
+	buffer := buf.NewPacket()
+	defer buffer.Release()
+	if from, err := conn.ReadPacket(buffer); err != nil || string(buffer.Bytes()) != "done" || from != muxTarget {
+		t.Fatalf("read %q from %v: %v", buffer.Bytes(), from, err)
 	}
 }

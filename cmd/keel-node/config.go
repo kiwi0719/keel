@@ -182,6 +182,9 @@ type UserConfig struct {
 	UUID           string `json:"uuid,omitempty"`
 	Flow           string `json:"flow,omitempty"` // "" or xtls-rprx-vision
 	SSKey          string `json:"ss_key,omitempty"`
+	// Shared: this user is a whole entry and carries all of its users'
+	// connections, so it gets maxSharedConns instead of maxUserConns.
+	Shared bool `json:"shared,omitempty"`
 
 	// QuotaBytes limits upload+download within Period; 0 means unlimited.
 	QuotaBytes int64 `json:"quota_bytes,omitempty"`

@@ -53,6 +53,9 @@ type session struct {
 	untrack func()
 }
 
+// sessionConn marks a session's own connection among its user's (see closeAll).
+type sessionConn struct{ io.Closer }
+
 func withSession(ctx context.Context, conn io.Closer) (context.Context, *session) {
 	s := &session{conn: conn}
 	return context.WithValue(ctx, sessionKey{}, s), s
@@ -65,7 +68,7 @@ func trackSession(ctx context.Context, u *userState) {
 	}
 	s.mu.Lock()
 	if s.untrack == nil {
-		s.untrack = u.track(s.conn)
+		s.untrack = u.track(sessionConn{s.conn})
 	}
 	s.mu.Unlock()
 }

@@ -497,8 +497,24 @@ type clientPacketConn struct {
 	session *udpSession
 }
 
+// withRoom returns the buffer if it has front bytes free before its data and
+// the AEAD tag's room after it, else a copy that has. Callers leave the room
+// FrontHeadroom asks for, but one that only knows per packet which conn it
+// goes to leaves sing's default of 1024 bytes, and a header with padding and
+// a long domain takes up to 1218: ExtendHeader would panic.
+func withRoom(buffer *buf.Buffer, front int) *buf.Buffer {
+	if buffer.Start() >= front && buffer.FreeLen() >= shadowaead.Overhead {
+		return buffer
+	}
+	roomy := buf.NewSize(front + buffer.Len() + shadowaead.Overhead)
+	roomy.Resize(front, 0)
+	common.Must1(roomy.Write(buffer.Bytes()))
+	buffer.Release()
+	return roomy
+}
+
 func (c *clientPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
-	defer buffer.Release()
+	defer func() { buffer.Release() }() // withRoom may replace it
 	var hdrLen int
 	if c.udpCipher != nil {
 		hdrLen = PacketNonceSize
@@ -519,6 +535,7 @@ func (c *clientPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksad
 	hdrLen += 2 // padding length
 	hdrLen += paddingLen
 	hdrLen += M.SocksaddrSerializer.AddrPortLen(destination)
+	buffer = withRoom(buffer, hdrLen)
 	header := buf.With(buffer.ExtendHeader(hdrLen))
 
 	var dataIndex int

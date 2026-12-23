@@ -3,6 +3,7 @@ package session
 import (
 	"crypto/md5"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,19 +20,36 @@ import (
 )
 
 // MaxStreams caps the open streams of one session; a client past it is
-// cut off, so one user cannot pile up goroutines without limit.
+// cut off, so one user cannot pile up goroutines without limit. Streams the
+// client ended but whose handler has not returned yet may add as many again.
 var MaxStreams = 1024
+
+// maxPendingControl caps the control frames waiting for a client that does
+// not read; one past it is cut off.
+const maxPendingControl = 64 << 10
+
+// controlTimeout is how long writing a server's control frames may take.
+var controlTimeout = 5 * time.Second
+
+var errControlBacklog = errors.New("too many control frames the peer does not read")
 
 type Session struct {
 	conn     net.Conn
 	connLock sync.Mutex
 
+	// Server: control frames to be written, in order, by whoever has
+	// connLock next (see writeControl).
+	control     []byte
+	controlLock sync.Mutex
+
 	streams    map[uint32]*Stream
 	streamId   atomic.Uint32
 	streamLock sync.RWMutex
 
-	queued atomic.Int64  // unread data of its streams (see StreamBuffer)
-	space  chan struct{} // a reader of one of its streams took data
+	queued     atomic.Int64  // unread data of its streams (see StreamBuffer)
+	userQueued *atomic.Int64 // the same for all of its user's, or nil (see LimitUser)
+	userLimit  int64
+	space      chan struct{} // a reader of one of its streams took data
 
 	dieOnce sync.Once
 	die     chan struct{}
@@ -57,6 +75,7 @@ type Session struct {
 
 	// server
 	onNewStream func(stream *Stream)
+	handling    atomic.Int32 // streams whose onNewStream has not returned
 }
 
 func NewClientSession(conn net.Conn, _padding *atomic.TypedValue[*padding.PaddingFactory], logger logger.Logger) *Session {
@@ -84,6 +103,13 @@ func NewServerSession(conn net.Conn, onNewStream func(stream *Stream), _padding 
 	s.space = make(chan struct{}, 1)
 	s.streams = make(map[uint32]*Stream)
 	return s
+}
+
+// LimitUser has the session count its unread data in queued as well, which the
+// sessions of one user share, and wait once that is past limit. To be called
+// before Run.
+func (s *Session) LimitUser(queued *atomic.Int64, limit int64) {
+	s.userQueued, s.userLimit = queued, limit
 }
 
 func (s *Session) Run() {
@@ -219,7 +245,7 @@ func (s *Session) recvLoop() error {
 					return nil
 				}
 				s.streamLock.Lock()
-				if len(s.streams) >= MaxStreams {
+				if len(s.streams) >= MaxStreams || s.handling.Load() >= int32(2*MaxStreams) {
 					s.streamLock.Unlock()
 					f := newFrame(cmdAlert, 0)
 					f.data = []byte("too many streams")
@@ -229,7 +255,9 @@ func (s *Session) recvLoop() error {
 				if _, ok := s.streams[sid]; !ok {
 					stream := newStream(sid, s)
 					s.streams[sid] = stream
+					s.handling.Add(1)
 					go func() {
+						defer s.handling.Add(-1)
 						if s.onNewStream != nil {
 							s.onNewStream(stream)
 						} else {
@@ -419,6 +447,16 @@ func (s *Session) writeControlFrame(frame frame) (int, error) {
 	binary.BigEndian.PutUint16(buffer.Extend(2), uint16(dataLen))
 	buffer.Write(frame.data)
 
+	if !s.isClient {
+		err := s.writeControl(buffer.Bytes())
+		buffer.Release()
+		if err != nil {
+			s.Close()
+			return 0, err
+		}
+		return dataLen, nil
+	}
+
 	s.conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
 
 	_, err := s.writeConn(buffer.Bytes())
@@ -433,7 +471,79 @@ func (s *Session) writeControlFrame(frame frame) (int, error) {
 	return dataLen, nil
 }
 
+// writeControl sends a server's control frame, or leaves it to the goroutine
+// that is writing now. A write to a client that stopped reading takes as long
+// as the client likes. The time a control frame has is a deadline of the whole
+// connection: set while such a write was going on it ended that one, and the
+// session with every stream in it.
+func (s *Session) writeControl(frame []byte) error {
+	s.controlLock.Lock()
+	if len(s.control)+len(frame) > maxPendingControl {
+		s.controlLock.Unlock()
+		return errControlBacklog
+	}
+	s.control = append(s.control, frame...)
+	s.controlLock.Unlock()
+	return s.flushControl()
+}
+
+// flushControl writes the waiting control frames unless someone is writing:
+// they look again after letting go of connLock.
+func (s *Session) flushControl() error {
+	for {
+		s.controlLock.Lock()
+		waiting := len(s.control) > 0
+		s.controlLock.Unlock()
+		if !waiting || !s.connLock.TryLock() {
+			return nil
+		}
+		err := s.writePendingControl()
+		s.connLock.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// writePendingControl is flushControl with connLock held.
+func (s *Session) writePendingControl() error {
+	s.controlLock.Lock()
+	frames := s.control
+	s.control = nil
+	s.controlLock.Unlock()
+	if len(frames) == 0 {
+		return nil
+	}
+	s.conn.SetWriteDeadline(time.Now().Add(controlTimeout))
+	_, err := s.conn.Write(frames)
+	s.conn.SetWriteDeadline(time.Time{})
+	return err
+}
+
+// writeServer writes data frames, after the control frames that came first:
+// a stream's SYNACK goes before its data.
+func (s *Session) writeServer(b []byte) (n int, err error) {
+	s.connLock.Lock()
+	if err = s.writePendingControl(); err != nil {
+		s.connLock.Unlock()
+		s.Close()
+		return 0, err
+	}
+	n, err = s.conn.Write(b)
+	s.connLock.Unlock()
+	if err != nil {
+		return n, err
+	}
+	if err = s.flushControl(); err != nil {
+		s.Close()
+	}
+	return n, err
+}
+
 func (s *Session) writeConn(b []byte) (n int, err error) {
+	if !s.isClient {
+		return s.writeServer(b)
+	}
 	s.connLock.Lock()
 	defer s.connLock.Unlock()
 

@@ -27,8 +27,80 @@ import (
 
 const (
 	dialTimeout = 10 * time.Second
-	udpTimeout  = 3 * time.Minute
+	// udpTimeout ends a UDP session this long after the last reply.
+	udpTimeout = 3 * time.Minute
 )
+
+// Sessions that only ever went to these ports end sooner. Each one holds
+// about 64 KB, a socket and one of its user's connections: a DNS exchange is
+// over with its answer, and QUIC gives up on an idle connection after about
+// 30 s itself. Vars so tests can shorten them.
+var (
+	udpTimeoutDNS  = 10 * time.Second // DNS and NTP
+	udpTimeoutQUIC = 30 * time.Second
+)
+
+func udpTimeoutFor(port uint16) time.Duration {
+	switch port {
+	case 53, 123:
+		return udpTimeoutDNS
+	case 443:
+		return udpTimeoutQUIC
+	default:
+		return udpTimeout
+	}
+}
+
+// Receive buffers of UDP sockets. A burst (QUIC sends hundreds of packets at
+// once) has to wait in one while a small machine gets round to reading it;
+// the system's default of about 200 KiB held under a hundred full packets,
+// and half of a 512-packet burst was lost on half a CPU. The kernel takes the
+// memory only for packets actually waiting, and caps the size at
+// net.core.rmem_max (raised by install.sh).
+const (
+	udpListenBuffer  = 4 << 20 // an exit's port, shared by every session on it
+	udpSessionBuffer = 1 << 20 // one session's socket
+)
+
+func setReadBuffer(conn any, size int) {
+	if c, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
+		c.SetReadBuffer(size)
+	}
+}
+
+// udpIdle ends a UDP socket's session when no reply came for the longest
+// timeout among the ports it was used for: one socket may carry packets to
+// many destinations.
+type udpIdle struct {
+	conn    interface{ SetReadDeadline(time.Time) error }
+	timeout atomic.Int64 // a time.Duration; only grows
+}
+
+func newUDPIdle(conn interface{ SetReadDeadline(time.Time) error }, port uint16) *udpIdle {
+	i := &udpIdle{conn: conn}
+	i.timeout.Store(int64(udpTimeoutFor(port)))
+	return i
+}
+
+// reading starts the timeout; called before each read.
+func (i *udpIdle) reading() {
+	for {
+		timeout := i.timeout.Load()
+		i.conn.SetReadDeadline(time.Now().Add(time.Duration(timeout)))
+		if i.timeout.Load() == timeout {
+			return // else sending raised it meanwhile: do not undo that
+		}
+	}
+}
+
+// sending notes a packet to port, called by the session's one writer. A read
+// already waiting on a shorter timeout gets the longer one.
+func (i *udpIdle) sending(port uint16) {
+	if timeout := udpTimeoutFor(port); int64(timeout) > i.timeout.Load() {
+		i.timeout.Store(int64(timeout))
+		i.conn.SetReadDeadline(time.Now().Add(timeout))
+	}
+}
 
 // outbound is one way for traffic to leave the node.
 type outbound interface {
@@ -241,7 +313,7 @@ type udpRoutes struct {
 	remotes map[string]N.PacketConn
 	opening map[string][]udpPacket // outbounds being opened, with the packets waiting for them
 	failed  map[string]time.Time   // outbounds that failed to open: skipped until then
-	in      chan udpPacket
+	in      *udpQueue              // replies for the client
 	done    chan struct{}
 	once    sync.Once
 }
@@ -266,7 +338,7 @@ func newUDPRoutes(ctx context.Context, r *router, user, tag string, first N.Pack
 		remotes: map[string]N.PacketConn{tag: first},
 		opening: make(map[string][]udpPacket),
 		failed:  make(map[string]time.Time),
-		in:      make(chan udpPacket, 64),
+		in:      newUDPQueue(backlogOf(ctx)),
 		done:    make(chan struct{}),
 	}
 	go u.read(tag, first)
@@ -275,6 +347,7 @@ func newUDPRoutes(ctx context.Context, r *router, user, tag string, first N.Pack
 
 // read forwards one remote's packets until it fails or idles out.
 func (u *udpRoutes) read(tag string, remote N.PacketConn) {
+	defer recoverConn("udp", u)
 	defer func() {
 		remote.Close()
 		u.mu.Lock()
@@ -292,25 +365,27 @@ func (u *udpRoutes) read(tag string, remote N.PacketConn) {
 		from, err := remote.ReadPacket(buffer)
 		if err != nil {
 			buffer.Release()
+			if errors.Is(err, syscall.ECONNREFUSED) {
+				continue // a server restarting: said once per packet sent
+			}
 			return
 		}
-		select {
-		case u.in <- udpPacket{buffer, from}:
-		case <-u.done:
-			buffer.Release()
-			return
-		}
+		u.in.push(udpPacket{buffer, from})
 	}
 }
 
 func (u *udpRoutes) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
-	select {
-	case p := <-u.in:
-		_, err := buffer.Write(p.buffer.Bytes())
-		p.buffer.Release()
-		return p.addr, err
-	case <-u.done:
-		return M.Socksaddr{}, net.ErrClosed
+	for {
+		if p, ok := u.in.pop(); ok {
+			_, err := buffer.Write(p.buffer.Bytes())
+			p.buffer.Release()
+			return p.addr, err
+		}
+		select {
+		case <-u.in.readable:
+		case <-u.done:
+			return M.Socksaddr{}, net.ErrClosed
+		}
 	}
 }
 
@@ -324,10 +399,11 @@ func (u *udpRoutes) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) err
 	u.mu.Lock()
 	if remote := u.remotes[tag]; remote != nil {
 		u.mu.Unlock()
-		return remote.WritePacket(buffer, destination)
+		return u.send(remote, buffer, destination)
 	}
 	if pending, ok := u.opening[tag]; ok {
-		if len(pending) < udpPendingMax {
+		// Counted like replies: an outbound may take dialTimeout to open.
+		if len(pending) < udpPendingMax && u.in.backlog.take(packetMemory(buffer), false) {
 			u.opening[tag] = append(pending, udpPacket{buffer, destination})
 		} else {
 			buffer.Release()
@@ -340,6 +416,7 @@ func (u *udpRoutes) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) err
 		buffer.Release()
 		return nil
 	}
+	u.in.backlog.take(packetMemory(buffer), true)
 	u.opening[tag] = []udpPacket{{buffer, destination}}
 	u.mu.Unlock()
 	if verbose {
@@ -347,6 +424,29 @@ func (u *udpRoutes) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) err
 	}
 	go u.open(out, tag, destination)
 	return nil
+}
+
+// send gives a packet to a remote. One a UDP socket cannot send (no route to
+// the address, port 0, too long) is dropped: an error would end the session,
+// with its other destinations. A panic must stop here too: this runs on a
+// goroutine of sing's copy, where it would end the process.
+func (u *udpRoutes) send(remote N.PacketConn, buffer *buf.Buffer, destination M.Socksaddr) error {
+	defer recoverConn("udp", u)
+	err := remote.WritePacket(buffer, destination)
+	if !undeliverable(err) {
+		return err
+	}
+	if verbose {
+		log.Print("[", u.user, "] udp ", destination, ": ", err)
+	}
+	return nil
+}
+
+// undeliverable reports whether err is about one packet a UDP socket would
+// not send, not about the socket.
+func undeliverable(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && strings.HasPrefix(op.Net, "udp") && !errors.Is(err, net.ErrClosed)
 }
 
 // open opens the outbound for tag, sends the packets that waited for it in
@@ -370,6 +470,7 @@ func (u *udpRoutes) open(out outbound, tag string, destination M.Socksaddr) {
 			u.opening[tag] = nil
 			u.mu.Unlock()
 			for _, p := range pending {
+				u.in.backlog.give(packetMemory(p.buffer))
 				if werr := remote.WritePacket(p.buffer, p.addr); werr != nil && verbose {
 					log.Print("[", u.user, "] udp ", p.addr, ": ", werr)
 				}
@@ -384,6 +485,7 @@ func (u *udpRoutes) open(out outbound, tag string, destination M.Socksaddr) {
 		}
 		u.mu.Unlock()
 		for _, p := range pending {
+			u.in.backlog.give(packetMemory(p.buffer))
 			p.buffer.Release()
 		}
 		switch {
@@ -418,14 +520,7 @@ func (u *udpRoutes) Close() error {
 			remote.Close()
 		}
 		u.mu.Unlock()
-		for {
-			select {
-			case p := <-u.in:
-				p.buffer.Release()
-			default:
-				return
-			}
-		}
+		u.in.close()
 	})
 	return nil
 }
@@ -614,25 +709,44 @@ func (d *directOutbound) dialTCP(ctx context.Context, destination M.Socksaddr) (
 
 // dialServer reaches an outbound's own server, which may be private.
 func (d *directOutbound) dialServer(ctx context.Context, server M.Socksaddr) (net.Conn, error) {
-	var dialer net.Dialer
-	return dialer.DialContext(ctx, d.network("tcp"), server.String())
+	return dialOwn(ctx, d.network("tcp"), server, d.ipv4Only)
 }
 
-func (d *directOutbound) listenUDP(context.Context, M.Socksaddr) (N.PacketConn, error) {
+// dialOwn dials a server the config names (an outbound's server, a REALITY
+// dest), which may be private. Every proxied connection makes one of these
+// dials, so a name goes through the DNS cache.
+func dialOwn(ctx context.Context, network string, server M.Socksaddr, ipv4Only bool) (net.Conn, error) {
+	var dialer net.Dialer
+	if !server.IsFqdn() {
+		return dialer.DialContext(ctx, network, server.String())
+	}
+	addrs, err := resolver.resolve(ctx, server.Fqdn, ipv4Only, dnsTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return dialAddrs(ctx, &dialer, network, addrs, server.Port)
+}
+
+func (d *directOutbound) listenUDP(_ context.Context, destination M.Socksaddr) (N.PacketConn, error) {
 	udpConn, err := net.ListenUDP(d.network("udp"), nil)
 	if err != nil {
 		return nil, err
 	}
-	return &udpOutbound{UDPConn: udpConn, ipv4Only: d.ipv4Only, allowPrivate: d.allowPrivate, resolved: make(map[string]netip.Addr)}, nil
+	setReadBuffer(udpConn, udpSessionBuffer)
+	return &udpOutbound{UDPConn: udpConn, idle: newUDPIdle(udpConn, destination.Port), ipv4Only: d.ipv4Only, allowPrivate: d.allowPrivate, resolved: make(map[string]netip.Addr)}, nil
 }
 
 func (d *directOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	var dialer net.Dialer
-	return dialer.DialContext(ctx, d.network(N.NetworkName(network)), destination.String())
+	return dialOwn(ctx, d.network(N.NetworkName(network)), destination, d.ipv4Only)
 }
 
 func (d *directOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	return net.ListenUDP(d.network("udp"), nil)
+	conn, err := net.ListenUDP(d.network("udp"), nil)
+	if err != nil {
+		return nil, err
+	}
+	setReadBuffer(conn, udpSessionBuffer)
+	return conn, nil
 }
 
 // socksOutbound sends traffic through a SOCKS5 proxy, e.g. a local sslocal
@@ -740,12 +854,43 @@ func (s *ssOutbound) listenUDP(ctx context.Context, destination M.Socksaddr) (N.
 		}
 		return conn.(N.PacketConn), nil
 	}
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, s.direct.network("udp"), s.server.String())
+	conn, err := dialOwn(ctx, s.direct.network("udp"), s.server, s.direct.ipv4Only)
 	if err != nil {
 		return nil, err
 	}
-	return s.method.DialPacketConn(&idleConn{conn}), nil
+	setReadBuffer(conn, udpSessionBuffer)
+	idle := newUDPIdle(conn, destination.Port)
+	socket := &idleConn{Conn: conn, idle: idle}
+	return &ssPacketConn{s.method.DialPacketConn(socket), idle, socket}, nil
+}
+
+// ssPacketConn tells the idle timeout below the SS conn where packets go, and
+// passes over packets that are no valid reply.
+type ssPacketConn struct {
+	N.NetPacketConn
+	idle   *udpIdle
+	socket *idleConn
+}
+
+func (c *ssPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	c.idle.sending(destination.Port)
+	return c.NetPacketConn.WritePacket(buffer, destination)
+}
+
+// ReadPacket returns the next valid reply. The SS conn makes an error of a
+// packet that came twice, or damaged, or from someone else; the network does
+// that now and then, and it is no reason to end the session.
+func (c *ssPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	start := buffer.Start()
+	for {
+		from, err := c.NetPacketConn.ReadPacket(buffer)
+		// Too many server sessions: the exit restarted twice within a minute,
+		// and only a new session gets through to it.
+		if err == nil || c.socket.readErr != nil || errors.Is(err, shadowaead_2022.ErrTooManyServerSessions) {
+			return from, err
+		}
+		buffer.Resize(start, 0)
+	}
 }
 
 // ssDialer lets the UDP-over-TCP client open its stream through the SS server.
@@ -762,29 +907,33 @@ func (d ssDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, er
 	return nil, E.New("ss2022 outbound: ListenPacket unsupported")
 }
 
-// idleConn ends a UDP session to the SS server after udpTimeout without
-// replies. It wraps the socket under the SS packet conn, so the SS conn's
-// header room is still visible to sing's copy.
+// idleConn ends a UDP session to the SS server once no reply came for its
+// idle timeout. It wraps the socket under the SS packet conn.
 type idleConn struct {
 	net.Conn
+	idle    *udpIdle
+	readErr error // of the last Read, for the one goroutine reading
 }
 
-func (c *idleConn) Read(p []byte) (int, error) {
-	c.SetReadDeadline(time.Now().Add(udpTimeout))
-	return c.Conn.Read(p)
+func (c *idleConn) Read(p []byte) (n int, err error) {
+	c.idle.reading()
+	n, err = c.Conn.Read(p)
+	c.readErr = err
+	return n, err
 }
 
 // udpOutbound adapts a UDP socket to N.PacketConn, resolving domain
-// destinations and expiring after udpTimeout of inactivity.
+// destinations and expiring once no reply came for its idle timeout.
 type udpOutbound struct {
 	*net.UDPConn
+	idle         *udpIdle
 	ipv4Only     bool
 	allowPrivate bool
 	resolved     map[string]netip.Addr
 }
 
 func (c *udpOutbound) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
-	c.SetReadDeadline(time.Now().Add(udpTimeout))
+	c.idle.reading()
 	n, addr, err := c.ReadFromUDPAddrPort(buffer.FreeBytes())
 	if err != nil {
 		return M.Socksaddr{}, err
@@ -826,6 +975,7 @@ func (c *udpOutbound) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) e
 	if !c.allowPrivate && !isPublic(addr) {
 		return nil // drop, as dialTCP refuses these
 	}
+	c.idle.sending(destination.Port)
 	_, err := c.WriteToUDPAddrPort(buffer.Bytes(), netip.AddrPortFrom(addr, destination.Port))
 	return err
 }

@@ -1,6 +1,6 @@
 module github.com/kiwi0719/keel
 
-go 1.26.10
+go 1.26.12
 
 replace github.com/anytls/sing-anytls => ./third_party/sing-anytls
 
@@ -15,7 +15,7 @@ require (
 )
 
 require (
-	github.com/andybalholm/brotli v1.0.6 // indirect
+	github.com/andybalholm/brotli v1.2.7 // indirect
 	github.com/gofrs/uuid/v5 v5.3.2 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect
 	github.com/klauspost/cpuid/v2 v2.0.12 // indirect

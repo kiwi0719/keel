@@ -349,6 +349,7 @@ process:
 		buffer.Truncate(buffer.Len() - shadowaead.Overhead)
 	}
 
+	newest := packetId > session.window.last
 	session.window.Add(packetId)
 
 	var headerType byte
@@ -388,9 +389,10 @@ process:
 
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
+	session.setReply(conn, metadata.Source, newest)
 	if !s.udpNat.Push(sessionId, buffer, destination) {
-		s.udpNat.NewContextPacket(ctx, sessionId, buffer, metadata, func(natConn N.PacketConn) (context.Context, N.PacketWriter) {
-			return auth.ContextWithUser(ctx, user), &serverPacketWriter{s.Service, conn, natConn, session, users.uCipher[user], M.SocksaddrFromNet(natConn.LocalAddr())}
+		s.udpNat.NewContextPacket(ctx, sessionId, buffer, metadata, func(N.PacketConn) (context.Context, N.PacketWriter) {
+			return auth.ContextWithUser(ctx, user), &serverPacketWriter{s.Service, session, users.uCipher[user]}
 		})
 	}
 	return nil

@@ -392,6 +392,9 @@ func (m *masterClient) tlsConfig() *tls.Config {
 		if bytes.Equal(sum[:], m.pin) || bytes.Equal(key[:], m.pin) {
 			return nil
 		}
+		if m.node == nil {
+			return fmt.Errorf("master certificate fingerprint %s does not match", hex.EncodeToString(sum[:]))
+		}
 		if c := m.node.config.Load(); c != nil && c.MasterSPKI != "" && strings.EqualFold(c.MasterSPKI, hex.EncodeToString(key[:])) {
 			return nil
 		}

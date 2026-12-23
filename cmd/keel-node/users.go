@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"os"
 	"sort"
 	"sync"
@@ -22,9 +23,13 @@ type userState struct {
 	down atomic.Int64 // bytes to the client, this period
 
 	blocked atomic.Bool // over quota or expired
+	shared  atomic.Bool // cfg.Shared, read without registry.mu
+	backlog udpBacklog
+	uploads atomic.Int64 // unread uploads in its AnyTLS and mux sessions
 
-	connMu sync.Mutex
-	conns  map[io.Closer]struct{}
+	connMu     sync.Mutex
+	conns      map[io.Closer]struct{}
+	fullLogged time.Time // when reaching the connection limit was last logged
 }
 
 func (u *userState) used() int64 {
@@ -34,6 +39,31 @@ func (u *userState) used() int64 {
 // maxUserConns caps one user's open connections, streams and UDP sessions
 // on this node, so a single user cannot use up its memory or descriptors.
 var maxUserConns = 2048
+
+// maxSharedConns is the same for a shared user (UserConfig.Shared): on an
+// exit one user is a whole entry, whose users would otherwise all be refused
+// once they held maxUserConns together. setSharedConns fits it to the machine.
+var maxSharedConns = 16384
+
+// maxUserUploads caps what one user's AnyTLS and mux sessions hold of uploads
+// their destinations are not taking, so that a user cannot fill the 32 MiB
+// each protocol has for everyone. A shared user, a whole entry, may.
+const maxUserUploads = 8 << 20
+
+// connMemory is what one open connection may take: an idle UDP session, the
+// most expensive kind, measured at 64 KB.
+const connMemory = 64 << 10
+
+// setSharedConns lets a shared user's connections fill the memory limit at
+// most, within [maxUserConns, 65536], and its UDP backlog an eighth of it,
+// within [maxUserBacklog, 128 MiB]. Called after setMemoryLimit.
+func setSharedConns(memoryLimit int64) {
+	if memoryLimit == math.MaxInt64 {
+		return // no limit set: keep the default
+	}
+	maxSharedConns = int(min(max(memoryLimit/connMemory, int64(maxUserConns)), 65536))
+	maxSharedBacklog = min(max(memoryLimit/8, maxUserBacklog), 128<<20)
+}
 
 var errTooManyConns = errors.New("too many open connections for this user")
 
@@ -50,11 +80,24 @@ func (u *userState) track(conn io.Closer) func() {
 	}
 }
 
-// full reports whether the user may not open another connection.
+// full reports whether the user may not open another connection. Refusals
+// look like a dead node from outside, so they are logged, once a minute.
 func (u *userState) full() bool {
+	limit := maxUserConns
+	if u.shared.Load() {
+		limit = maxSharedConns
+	}
 	u.connMu.Lock()
-	defer u.connMu.Unlock()
-	return len(u.conns) >= maxUserConns
+	full := len(u.conns) >= limit
+	report := full && time.Since(u.fullLogged) >= time.Minute
+	if report {
+		u.fullLogged = time.Now()
+	}
+	u.connMu.Unlock()
+	if report {
+		log.Printf("user %s has %d open connections, the limit: refusing new ones", u.name, limit)
+	}
+	return full
 }
 
 func (u *userState) closeAll() int {
@@ -62,8 +105,17 @@ func (u *userState) closeAll() int {
 	conns := u.conns
 	u.conns = make(map[io.Closer]struct{})
 	u.connMu.Unlock()
+	// Sessions first: closing a stream tells the client, which waits for as
+	// long as a client that stopped reading likes, unless its session is gone.
 	for conn := range conns {
-		conn.Close()
+		if s, ok := conn.(sessionConn); ok {
+			s.Close()
+		}
+	}
+	for conn := range conns {
+		if _, ok := conn.(sessionConn); !ok {
+			conn.Close()
+		}
 	}
 	return len(conns)
 }
@@ -147,6 +199,8 @@ func (r *registry) apply(users []UserConfig) {
 			u.up.Add(lost)
 		}
 		u.cfg = cfg
+		u.shared.Store(cfg.Shared)
+		u.backlog.shared.Store(cfg.Shared)
 		next[cfg.Name] = u
 	}
 	var removed []*userState

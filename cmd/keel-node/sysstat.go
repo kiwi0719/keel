@@ -230,6 +230,18 @@ func setMemoryLimit() {
 	log.Printf("memory limit %d MiB, half of %d MiB (GOMEMLIMIT overrides)", limit>>20, total>>20)
 }
 
+// checkUDPBufferLimit says so when the system caps UDP receive buffers below
+// what the node asks for: nodes installed before install.sh raised it.
+func checkUDPBufferLimit() {
+	fields := readFields("/proc/sys/net/core/rmem_max")
+	if len(fields) == 0 {
+		return
+	}
+	if v, err := strconv.Atoi(fields[0]); err == nil && v < udpListenBuffer {
+		log.Printf("net.core.rmem_max is %d KiB: bursts of UDP may lose packets; rerun the install command from the panel, or set it to %d", v>>10, udpListenBuffer)
+	}
+}
+
 // readTCPSegments returns RetransSegs and OutSegs from /proc/net/snmp.
 func readTCPSegments() (retrans, out uint64, ok bool) {
 	content, err := os.ReadFile("/proc/net/snmp")

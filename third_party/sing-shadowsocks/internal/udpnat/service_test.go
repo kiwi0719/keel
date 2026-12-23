@@ -55,7 +55,7 @@ func TestFullQueueDropsInsteadOfBlocking(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		for i := 0; i < 1000; i++ { // far past the 64-packet queue
+		for i := 0; i < 1000; i++ { // far past what 16 KiB buffers fit in the queue
 			send(stalled)
 		}
 		send(other)

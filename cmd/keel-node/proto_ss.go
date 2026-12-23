@@ -8,11 +8,11 @@ import (
 	"io"
 	"log"
 	"net"
+	"runtime/debug"
 	"time"
 
 	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
 	"github.com/sagernet/sing/common/buf"
-	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -54,6 +54,7 @@ func newSSInbound(config InboundConfig, h *handler) (inbound, error) {
 			in.close()
 			return nil, err
 		}
+		setReadBuffer(in.udpConn, udpListenBuffer)
 		go in.loopUDP()
 	}
 	return in, nil
@@ -76,24 +77,44 @@ func (in *ssInbound) serve(conn net.Conn) {
 	}
 }
 
+// loopUDP receives for every UDP session until the port is closed. As in
+// acceptLoop, other errors are waited out: returning would leave the port
+// bound but dead.
 func (in *ssInbound) loopUDP() {
-	writer := bufio.NewPacketConn(in.udpConn)
+	replies := newUDPReplies(in.udpConn)
+	var wait time.Duration
 	for {
 		// The service keeps the buffer, so each packet gets a new one.
 		buffer := buf.NewPacket()
-		n, addr, err := in.udpConn.ReadFromUDPAddrPort(buffer.FreeBytes())
+		n, addr, reply, err := replies.read(buffer.FreeBytes())
 		if err != nil {
 			buffer.Release()
-			if !errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			wait = min(max(wait*2, 5*time.Millisecond), time.Second)
+			if wait == time.Second {
 				log.Print("ss2022: udp: ", err)
 			}
-			return
+			time.Sleep(wait)
+			continue
 		}
+		wait = 0
 		buffer.Truncate(n)
-		source := M.SocksaddrFromNetIP(addr).Unwrap()
-		if err = in.service.NewPacket(context.Background(), writer, buffer, M.Metadata{Source: source}); err != nil && verbose {
-			log.Print("ss2022: packet from ", source, ": ", err)
+		in.packet(reply, buffer, M.SocksaddrFromNetIP(addr).Unwrap())
+	}
+}
+
+// packet handles one packet. A panic costs that packet: loopUDP has no
+// connection to close, and everyone's UDP depends on it.
+func (in *ssInbound) packet(reply *udpReply, buffer *buf.Buffer, source M.Socksaddr) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("ss2022: panic: %v\n%s", r, debug.Stack())
 		}
+	}()
+	if err := in.service.NewPacket(context.Background(), reply, buffer, M.Metadata{Source: source}); err != nil && verbose {
+		log.Print("ss2022: packet from ", source, ": ", err)
 	}
 }
 

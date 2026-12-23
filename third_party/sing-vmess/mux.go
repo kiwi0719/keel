@@ -19,6 +19,14 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
+// MuxMaxStreams caps the sub-streams of one session being handled at once; a
+// client past it is cut off.
+var MuxMaxStreams = 2048
+
+// maxMuxRefusals caps the close frames for unknown session IDs waiting to be
+// written.
+const maxMuxRefusals = 16
+
 func HandleMuxConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, handler Handler) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	session := &serverSession{
@@ -31,6 +39,9 @@ func HandleMuxConnection(ctx context.Context, conn net.Conn, source M.Socksaddr,
 		streams:      make(map[uint16]*serverStream),
 		space:        make(chan struct{}, 1),
 		writer:       std_bufio.NewWriter(conn),
+	}
+	if queuer, ok := handler.(UploadQueuer); ok {
+		session.userQueued, session.userLimit = queuer.UploadQueue(ctx)
 	}
 	go func() {
 		<-ctx.Done()
@@ -54,7 +65,11 @@ type serverSession struct {
 	writeAccess  sync.Mutex
 	writeRace    uint32
 	queued       atomic.Int64  // unread data of its sub-streams (see MuxStreamBuffer)
+	userQueued   *atomic.Int64 // the same for all of its user's, or nil (see UploadQueuer)
+	userLimit    int64
 	space        chan struct{} // a reader of one of its sub-streams took data
+	handling     atomic.Int32  // sub-streams whose handler has not returned
+	refusals     atomic.Int32  // see refuse
 }
 
 type serverStream struct {
@@ -115,6 +130,11 @@ func (c *serverSession) recv() error {
 	var stream *serverStream
 	switch status {
 	case StatusNew:
+		// Counted until the handler returns, not until the sub-stream ends: a
+		// handler closing one waits for the client to read.
+		if c.handling.Add(1) > int32(MuxMaxStreams) {
+			return E.New("too many mux sub-streams")
+		}
 		stream = &serverStream{
 			network,
 			destination,
@@ -133,6 +153,7 @@ func (c *serverSession) recv() error {
 			return E.New("bad network: ", network)
 		}
 		go func() {
+			defer c.handling.Add(-1)
 			if network == NetworkTCP {
 				conn := &serverMuxConn{
 					sessionID,
@@ -156,7 +177,7 @@ func (c *serverSession) recv() error {
 		stream, loaded = c.streams[sessionID]
 		c.streamAccess.Unlock()
 		if !loaded {
-			go c.syncClose(sessionID, true)
+			c.refuse(sessionID)
 		}
 	case StatusEnd:
 		if option&OptionError == OptionError {
@@ -199,6 +220,23 @@ func (c *serverSession) recv() error {
 	}
 	stream.queue.push(data, destination, stream.network == NetworkTCP)
 	return nil
+}
+
+// writeDirect writes a whole frame without copying it into the write buffer.
+// It takes writeAccess like the other writers: frames of up to 64 KiB leave
+// that buffer in several writes, which another frame must not come between,
+// and the conn below may put something of its own (VLESS's response header,
+// Vision's padding) in front of its first writes.
+func (c *serverSession) writeDirect(buffer *buf.Buffer) error {
+	c.writeAccess.Lock()
+	defer c.writeAccess.Unlock()
+	if c.writer.Buffered() > 0 { // a frame that left flushing to the next one
+		if err := c.writer.Flush(); err != nil {
+			buffer.Release()
+			return err
+		}
+	}
+	return c.directWriter.WriteBuffer(buffer)
 }
 
 func (c *serverSession) syncWrite(sessionID uint16, data []byte) (int, error) {
@@ -328,6 +366,21 @@ func (c *serverSession) writeCloseFrame(sessionID uint16, hasError bool) error {
 	return err
 }
 
+// refuse tells the client a sub-stream is not there, without holding up the
+// session. A client that sends but does not read would pile up a goroutine
+// per 6-byte frame, so past maxMuxRefusals it is not told: it will be on a
+// later frame.
+func (c *serverSession) refuse(sessionID uint16) {
+	if c.refusals.Add(1) > maxMuxRefusals {
+		c.refusals.Add(-1)
+		return
+	}
+	go func() {
+		defer c.refusals.Add(-1)
+		c.syncClose(sessionID, true)
+	}()
+}
+
 type serverMuxConn struct {
 	sessionID uint16
 	queue     *muxQueue
@@ -365,7 +418,7 @@ func (c *serverMuxConn) WriteBuffer(buffer *buf.Buffer) error {
 	header[4] = StatusKeep
 	header[5] = OptionData
 	binary.BigEndian.PutUint16(header[6:], uint16(dataLen))
-	return c.session.directWriter.WriteBuffer(buffer)
+	return c.session.writeDirect(buffer)
 }
 
 func (c *serverMuxConn) FrontHeadroom() int {
@@ -487,7 +540,7 @@ func (c *serverMuxPacketConn) WritePacket(buffer *buf.Buffer, destination M.Sock
 		return err
 	}
 	binary.BigEndian.PutUint16(header[7+addrLen:], uint16(dataLen))
-	return c.session.directWriter.WriteBuffer(buffer)
+	return c.session.writeDirect(buffer)
 }
 
 func (c *serverMuxPacketConn) FrontHeadroom() int {

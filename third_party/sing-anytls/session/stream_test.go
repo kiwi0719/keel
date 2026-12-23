@@ -190,18 +190,52 @@ func TestStreamQueueAccounting(t *testing.T) {
 	cs.Write(randomBytes(40 << 10))
 	ss := accept(t, streams)
 	deadline := time.Now().Add(5 * time.Second)
-	for queuedBytes.Load() < 40<<10 && time.Now().Before(deadline) {
+	for queuedBytes.Load() < 40<<10+queueOverhead && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if n := queuedBytes.Load(); n != 40<<10 || ss.sess.queued.Load() != n {
-		t.Fatalf("queued %d (session %d), want %d", n, ss.sess.queued.Load(), 40<<10)
+	if n := queuedBytes.Load(); n != 40<<10+queueOverhead || ss.sess.queued.Load() != n {
+		t.Fatalf("queued %d (session %d), want %d", n, ss.sess.queued.Load(), 40<<10+queueOverhead)
 	}
 	io.ReadFull(ss, make([]byte, 10<<10))
-	if n := queuedBytes.Load(); n != 30<<10 {
-		t.Fatalf("queued %d after reading 10 KiB, want %d", n, 30<<10)
+	if n := queuedBytes.Load(); n != 30<<10+queueOverhead {
+		t.Fatalf("queued %d after reading 10 KiB, want %d", n, 30<<10+queueOverhead)
 	}
 	ss.Close()
 	if n := queuedBytes.Load(); n != 0 || ss.sess.queued.Load() != 0 {
 		t.Fatalf("queued %d (session %d) after close, want 0", n, ss.sess.queued.Load())
+	}
+}
+
+// The limits hold for one-byte frames too, whose buffers are most of what
+// they take: a stream nobody reads stops taking them after some 500.
+func TestSmallFramesCountWhatTheyTake(t *testing.T) {
+	client, streams := sessionPair(t)
+	cs, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.Write([]byte("x"))
+	ss := accept(t, streams)
+	go func() {
+		for i := 0; i < 5000; i++ {
+			if _, err := cs.Write([]byte("x")); err != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	ss.mu.Lock()
+	frames, queued := len(ss.queue), ss.queued
+	ss.mu.Unlock()
+	if want := StreamBuffer / (1 + queueOverhead); frames != want || queued != want*(1+queueOverhead) {
+		t.Fatalf("%d frames counted as %d bytes, want %d frames", frames, queued, want)
+	}
+	// Nothing is lost by waiting.
+	ss.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := io.ReadFull(ss, make([]byte, 5001)); err != nil {
+		t.Fatalf("read %d bytes: %v", n, err)
+	}
+	if n := ss.sess.queued.Load(); n != 0 {
+		t.Fatalf("session still counts %d", n)
 	}
 }

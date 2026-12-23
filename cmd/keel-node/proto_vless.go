@@ -86,8 +86,11 @@ func newRealityConfig(c *RealityConfig) (*utls.RealityConfig, error) {
 	} else {
 		config.Log = func(string, ...any) {}
 	}
-	dialer := net.Dialer{Timeout: dialTimeout}
-	config.DialContext = dialer.DialContext
+	// Every client connection dials dest first (serve bounds it by
+	// dialTimeout), so its name goes through the DNS cache.
+	config.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		return dialOwn(ctx, network, M.ParseSocksaddr(address), false)
+	}
 	for _, name := range c.ServerNames {
 		config.ServerNames[name] = true
 	}

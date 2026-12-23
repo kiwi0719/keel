@@ -17,8 +17,11 @@ import (
 //
 // Answers are kept for dnsHit (failures for dnsMiss): Go does not expose the
 // TTL, so these are fixed upper bounds. Concurrent lookups of one name share
-// one query. The private-address checks still apply to every address an
-// answer yields, where it is dialed or sent to.
+// one query. When the resolver itself fails (a timeout, SERVFAIL; not "no such
+// name"), the last answer is used for up to dnsStale: one lost query must not
+// fail every connection to an exit until dnsMiss is over. The private-address
+// checks still apply to every address an answer yields, where it is dialed or
+// sent to.
 type dnsCache struct {
 	lookup func(ctx context.Context, network, host string) ([]netip.Addr, error)
 
@@ -36,11 +39,16 @@ type dnsEntry struct {
 	addrs   []netip.Addr
 	err     error
 	expires time.Time
+	at      time.Time // when the resolver gave addrs
+	// The answer this lookup replaces, if any, set before it starts.
+	last   []netip.Addr
+	lastAt time.Time
 }
 
 const (
 	dnsHit        = 30 * time.Second
 	dnsMiss       = 10 * time.Second
+	dnsStale      = time.Hour
 	dnsTimeout    = 5 * time.Second
 	dnsMaxEntries = 4096
 )
@@ -88,11 +96,15 @@ func (c *dnsCache) entry(key dnsKey) *dnsEntry {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	next := &dnsEntry{done: make(chan struct{})}
 	if e := c.entries[key]; e != nil {
 		select {
 		case <-e.done:
 			if now.Before(e.expires) {
 				return e
+			}
+			if e.err == nil {
+				next.last, next.lastAt = e.addrs, e.at
 			}
 		default:
 			return e // in flight
@@ -101,10 +113,9 @@ func (c *dnsCache) entry(key dnsKey) *dnsEntry {
 	if len(c.entries) >= dnsMaxEntries {
 		c.evictLocked(now)
 	}
-	e := &dnsEntry{done: make(chan struct{})}
-	c.entries[key] = e
-	go c.run(key, e)
-	return e
+	c.entries[key] = next
+	go c.run(key, next)
+	return next
 }
 
 func (c *dnsCache) run(key dnsKey, e *dnsEntry) {
@@ -115,19 +126,27 @@ func (c *dnsCache) run(key dnsKey, e *dnsEntry) {
 	ctx, cancel := context.WithTimeout(context.Background(), dnsTimeout)
 	addrs, err := c.lookup(ctx, network, key.name)
 	cancel()
-	if err == nil && len(addrs) == 0 {
-		err = errNoAddress
+	now := time.Now()
+	at, keep := now, dnsHit
+	var dnsErr *net.DNSError
+	switch {
+	case err == nil && len(addrs) == 0:
+		err, keep = errNoAddress, dnsMiss
+	case err != nil:
+		keep = dnsMiss
+		gone := errors.As(err, &dnsErr) && dnsErr.IsNotFound
+		if !gone && len(e.last) > 0 && now.Sub(e.lastAt) < dnsStale {
+			addrs, at, err = e.last, e.lastAt, nil
+		}
 	}
+	// A copy: addresses kept from the last answer are still being read.
+	unmapped := make([]netip.Addr, len(addrs))
 	for i := range addrs {
-		addrs[i] = addrs[i].Unmap()
+		unmapped[i] = addrs[i].Unmap()
 	}
 	c.mu.Lock()
-	e.addrs, e.err = addrs, err
-	if err != nil {
-		e.expires = time.Now().Add(dnsMiss)
-	} else {
-		e.expires = time.Now().Add(dnsHit)
-	}
+	e.addrs, e.err, e.at, e.expires = unmapped, err, at, now.Add(keep)
+	e.last = nil
 	close(e.done)
 	c.mu.Unlock()
 }

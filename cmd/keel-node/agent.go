@@ -63,7 +63,7 @@ func agentMain(args []string) int {
 	case "logs", "log":
 		err = agentLogs(rest)
 	case "update":
-		err = agentUpdate(statusPath)
+		err = agentUpdate(*configPath, statusPath)
 	case "version", "-v", "--version":
 		fmt.Println(version, buildTime())
 	case "help", "-h", "--help":
@@ -390,7 +390,7 @@ func humanBytes(n uint64) string {
 
 // agentUpdate downloads keel-node from the master the service talks to,
 // checks that it runs, swaps it in and restarts the service.
-func agentUpdate(statusPath string) error {
+func agentUpdate(configPath, statusPath string) error {
 	s, err := readStatus(statusPath)
 	if err != nil || s.Master == nil || s.Master.URL == "" {
 		return errors.New("不知道主控地址（服务要先跑起来并连着主控）")
@@ -408,8 +408,15 @@ func agentUpdate(statusPath string) error {
 	}
 	url := strings.TrimSuffix(s.Master.URL, "/") + "/dl/keel-node-linux-" + runtime.GOARCH
 	fmt.Println("下载", url)
+	// The service also accepts the key the master pushed in its config; a node
+	// installed with the old certificate's fingerprint needs that here too
+	// once the panel has a CA certificate.
+	n := &node{}
+	if config, err := loadConfig(configPath, false); err == nil {
+		n.config.Store(config)
+	}
 	client := &http.Client{Timeout: 5 * time.Minute, Transport: &http.Transport{
-		Proxy: http.ProxyFromEnvironment, TLSClientConfig: (&masterClient{pin: pin}).tlsConfig(),
+		Proxy: http.ProxyFromEnvironment, TLSClientConfig: (&masterClient{pin: pin, node: n}).tlsConfig(),
 	}}
 	resp, err := client.Get(url)
 	if err != nil {

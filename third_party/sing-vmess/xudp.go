@@ -62,6 +62,31 @@ func (c *XUDPConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 
 func (c *XUDPConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
 	start := buffer.Start()
+	// A loop, not a call to itself: a peer may send any number of frames
+	// without data, and each would add a stack frame until the process dies.
+	for {
+		var hasData bool
+		destination, hasData, err = c.readFrame(buffer)
+		if err != nil {
+			return M.Socksaddr{}, err
+		}
+		if hasData {
+			break
+		}
+		buffer.Resize(start, 0)
+	}
+	lengthBytes, err := buffer.ReadBytes(2)
+	if err != nil {
+		return
+	}
+	length := binary.BigEndian.Uint16(lengthBytes)
+	buffer.Resize(start, 0)
+	_, err = buffer.ReadFullFrom(c.reader, int(length))
+	return
+}
+
+// readFrame reads one frame up to its data, whose length it leaves in buffer.
+func (c *XUDPConn) readFrame(buffer *buf.Buffer) (destination M.Socksaddr, hasData bool, err error) {
 	_, err = buffer.ReadFullFrom(c.reader, 6)
 	if err != nil {
 		return
@@ -77,7 +102,7 @@ func (c *XUDPConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err 
 	}
 	switch header[2] {
 	case StatusNew:
-		return M.Socksaddr{}, E.New("unexpected frame new")
+		return M.Socksaddr{}, false, E.New("unexpected frame new")
 	case StatusKeep:
 		if length != 4 {
 			_, err = buffer.ReadFullFrom(c.reader, int(length)-2)
@@ -98,29 +123,16 @@ func (c *XUDPConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err 
 			destination = c.destination
 		}
 	case StatusEnd:
-		return M.Socksaddr{}, io.EOF
+		return M.Socksaddr{}, false, io.EOF
 	case StatusKeepAlive:
 	default:
-		return M.Socksaddr{}, E.New("unexpected frame: ", buffer.Byte(2))
+		return M.Socksaddr{}, false, E.New("unexpected frame: ", header[2])
 	}
 	// option error
 	if header[3]&2 == 2 {
-		return M.Socksaddr{}, E.Cause(net.ErrClosed, "remote closed")
+		return M.Socksaddr{}, false, E.Cause(net.ErrClosed, "remote closed")
 	}
-	// option data
-	if header[3]&1 != 1 {
-		buffer.Resize(start, 0)
-		return c.ReadPacket(buffer)
-	} else {
-		lengthBytes, err = buffer.ReadBytes(2)
-		if err != nil {
-			return
-		}
-		length = binary.BigEndian.Uint16(lengthBytes)
-		buffer.Resize(start, 0)
-		_, err = buffer.ReadFullFrom(c.reader, int(length))
-		return
-	}
+	return destination, header[3]&1 == 1, nil
 }
 
 func (c *XUDPConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {

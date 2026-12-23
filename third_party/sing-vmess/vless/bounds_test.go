@@ -2,9 +2,12 @@ package vless
 
 import (
 	"bytes"
-	"github.com/sagernet/sing/common/buf"
+	"net"
+	"runtime/debug"
 	"testing"
 
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/logger"
 )
 
@@ -64,5 +67,39 @@ func TestVisionPaddingIsZeroed(t *testing.T) {
 			}
 		}
 		out.Release()
+	}
+}
+
+// emptyBlocks is a connection sending n padding blocks without content, one
+// per read, and then one with "done".
+type emptyBlocks struct {
+	net.Conn
+	n, sent int
+}
+
+func (c *emptyBlocks) Read(p []byte) (int, error) {
+	c.sent++
+	switch {
+	case c.sent == 1:
+		return copy(p, make([]byte, 16+5)), nil // the user's UUID (zero) comes first
+	case c.sent <= c.n:
+		return copy(p, make([]byte, 5)), nil
+	default:
+		return copy(p, append([]byte{commandPaddingEnd, 0, 4, 0, 0}, "done"...)), nil
+	}
+}
+
+func TestVisionEmptyBlocksTakeNoStack(t *testing.T) {
+	defer debug.SetMaxStack(debug.SetMaxStack(1 << 20)) // past it the process dies
+	for _, size := range []int{1024, 2 * xrayChunkSize} {
+		conn := &emptyBlocks{n: 200_000}
+		c := &VisionConn{
+			Conn: conn, reader: bufio.NewChunkReader(conn, xrayChunkSize), logger: logger.NOP(),
+			numberOfPacketToFilter: 8, remainingServerHello: -1, withinPaddingBuffers: true, remainingContent: -1, remainingPadding: -1,
+		}
+		p := make([]byte, size)
+		if n, err := c.Read(p); err != nil || string(p[:n]) != "done" {
+			t.Fatalf("read %q: %v", p[:n], err)
+		}
 	}
 }

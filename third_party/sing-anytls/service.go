@@ -30,6 +30,13 @@ type Service struct {
 	logger          logger.ContextLogger
 }
 
+// UploadQueuer is what a Handler implements to limit what one user's sessions
+// may hold of data their streams' readers have not taken: it returns the
+// user's counter and limit, or a nil counter for none. See Session.LimitUser.
+type UploadQueuer interface {
+	UploadQueue(ctx context.Context) (queued *stdatomic.Int64, limit int64)
+}
+
 type ServiceConfig struct {
 	PaddingScheme   []byte
 	Users           []User
@@ -121,6 +128,9 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 
 		s.handler.NewConnectionEx(ctx, stream, source, destination, onClose)
 	}, &s.padding, s.logger)
+	if queuer, ok := s.handler.(UploadQueuer); ok {
+		session.LimitUser(queuer.UploadQueue(ctx))
+	}
 	session.Run()
 	session.Close()
 	return nil

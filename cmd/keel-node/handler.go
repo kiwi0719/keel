@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
 	"sync/atomic"
 
@@ -26,6 +27,19 @@ func (h *handler) user(ctx context.Context) *userState {
 	return h.users.lookup(name)
 }
 
+// UploadQueue gives an AnyTLS or mux session its user's upload counter and
+// limit (see maxUserUploads); sing-anytls and sing-vmess look for it.
+func (h *handler) UploadQueue(ctx context.Context) (*atomic.Int64, int64) {
+	user := h.user(ctx)
+	if user == nil {
+		return nil, 0 // its streams are refused
+	}
+	if user.shared.Load() {
+		return &user.uploads, math.MaxInt64
+	}
+	return &user.uploads, maxUserUploads
+}
+
 // handler receives every proxied connection from every inbound. The inbound
 // has already authenticated the user and put the name in the context.
 type handler struct {
@@ -45,6 +59,7 @@ func (h *handler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 		return
 	}
 	trackSession(ctx, user)
+	ctx = withBacklog(ctx, &user.backlog)
 	untrack := user.track(conn)
 	defer untrack()
 	defer N.CloseOnHandshakeFailure(conn, onClose, nil)
@@ -81,6 +96,7 @@ func (h *handler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 		return
 	}
 	trackSession(ctx, user)
+	ctx = withBacklog(ctx, &user.backlog)
 	untrack := user.track(conn)
 	defer untrack()
 	defer N.CloseOnHandshakeFailure(conn, onClose, nil)

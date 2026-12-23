@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -223,7 +224,7 @@ func TestMuxUDPDropsInsteadOfWaiting(t *testing.T) {
 		}
 		break
 	}
-	if limit := MuxStreamBuffer / len(packet); received < limit-1 || received > limit+1 {
+	if limit := MuxStreamBuffer / (len(packet) + muxItemOverhead); received < limit-1 || received > limit+1 {
 		t.Fatalf("%d packets kept, want about %d", received, limit)
 	}
 }
@@ -256,18 +257,88 @@ func TestMuxQueueAccounting(t *testing.T) {
 	client.Write(muxFrame(1, StatusNew, OptionData, NetworkTCP, muxTarget, muxRandom(20000)))
 	conn := <-h.tcp
 	deadline := time.Now().Add(5 * time.Second)
-	for muxQueued.Load()-base != 20000 && time.Now().Before(deadline) {
+	for muxQueued.Load()-base != 20000+muxItemOverhead && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if n := muxQueued.Load() - base; n != 20000 {
-		t.Fatalf("queued %d, want 20000", n)
+	if n := muxQueued.Load() - base; n != 20000+muxItemOverhead {
+		t.Fatalf("queued %d, want %d", n, 20000+muxItemOverhead)
 	}
 	readAll(t, conn, 5000)
-	if n := muxQueued.Load() - base; n != 15000 {
-		t.Fatalf("queued %d after reading 5000, want 15000", n)
+	if n := muxQueued.Load() - base; n != 15000+muxItemOverhead {
+		t.Fatalf("queued %d after reading 5000, want %d", n, 15000+muxItemOverhead)
 	}
 	conn.Close()
 	if n := muxQueued.Load() - base; n != 0 {
 		t.Fatalf("queued %d after close, want 0", n)
+	}
+}
+
+// A client that sends but never reads must not pile up goroutines waiting to
+// answer it.
+func TestMuxUnreadAnswersAreBounded(t *testing.T) {
+	client, server := net.Pipe() // no buffers: the first answer already waits
+	defer client.Close()
+	defer server.Close()
+	go HandleMuxConnection(context.Background(), server, M.Socksaddr{}, nil)
+	before := runtime.NumGoroutine()
+	frames := bytes.Repeat(muxFrame(9, StatusKeep, 0, 0, M.Socksaddr{}, nil), 1000)
+	client.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	for i := 0; i < 50; i++ {
+		if _, err := client.Write(frames); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := runtime.NumGoroutine() - before; n > 2*maxMuxRefusals {
+		t.Fatalf("%d goroutines for 50000 unanswered frames", n)
+	}
+}
+
+// blockingHandler never returns, like a relay whose client does not read.
+type blockingHandler struct{ done chan struct{} }
+
+func (h blockingHandler) NewConnectionEx(context.Context, net.Conn, M.Socksaddr, M.Socksaddr, N.CloseHandlerFunc) {
+	<-h.done
+}
+
+func (h blockingHandler) NewPacketConnectionEx(context.Context, N.PacketConn, M.Socksaddr, M.Socksaddr, N.CloseHandlerFunc) {
+	<-h.done
+}
+
+func TestMuxTooManyStreamsEndTheSession(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	h := blockingHandler{make(chan struct{})}
+	defer close(h.done)
+	ended := make(chan error, 1)
+	go func() { ended <- HandleMuxConnection(context.Background(), server, M.Socksaddr{}, h) }()
+	client.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	for i := 0; i <= MuxMaxStreams; i++ {
+		// One ID over and over: the open sub-streams are not what is counted.
+		if _, err := client.Write(muxFrame(1, StatusNew, 0, NetworkTCP, muxTarget, nil)); err != nil {
+			t.Fatalf("stream %d: %v", i, err)
+		}
+	}
+	select {
+	case err := <-ended:
+		if err == nil {
+			t.Fatal("ended without an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session went on")
+	}
+}
+
+func TestMuxSmallFramesCountWhatTheyTake(t *testing.T) {
+	client, h := muxPair(t)
+	base := muxQueued.Load()
+	client.Write(muxFrame(1, StatusNew, OptionData, NetworkUDP, muxTarget, []byte("x")))
+	<-h.udp
+	frame := muxFrame(1, StatusKeep, OptionData, NetworkUDP, muxTarget, []byte("x"))
+	client.Write(bytes.Repeat(frame, 5000))
+	client.Write(muxFrame(2, StatusNew, 0, NetworkTCP, muxTarget, nil))
+	<-h.tcp // everything before it was handled
+	if n := muxQueued.Load() - base; n > int64(MuxStreamBuffer) || n < int64(MuxStreamBuffer)/2 {
+		t.Fatalf("queued %d, want about %d", n, MuxStreamBuffer)
 	}
 }

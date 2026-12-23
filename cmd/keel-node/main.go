@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -56,6 +57,8 @@ func main() {
 	flag.Parse()
 	log.Print("keel-node ", version, " protocols: ", builtProtocols())
 	setMemoryLimit()
+	setSharedConns(debug.SetMemoryLimit(-1)) // -1 only reads it
+	checkUDPBufferLimit()
 
 	certDir = filepath.Dir(*configPath)
 	n := &node{users: newRegistry(*statePath), running: make(map[string]*runningInbound), prober: newProber(), destProber: newProber(), started: time.Now()}
