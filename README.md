@@ -134,7 +134,7 @@ keel-master -data /var/lib/keel-master -listen 0.0.0.0:8443
 
 - **探针**：总速率、在线数、本月流量；每台节点的 CPU、内存、硬盘、速率、本月流量、开机时长。点开卡片看到国内三网（电信 / 联通 / 移动）的延迟、波动、重传和近 1 小时曲线（默认测上海三网，用的是 [Zstatic](https://china-tcping-list.vercel.app/) 公开的 TCPing 节点 `sh-ct/cu/cm-v4.ip.zstaticcdn.com:80`，可在「设置」里改；节点每 30 秒 TCPing 一轮）。
 - **线路**：入口卡片上点一下出口就是改默认出口；分流按规则集（AI、YouTube、流媒体、Telegram、游戏、Google，名单在 [rules/](rules/)）各选一个出口或直连。下面是出口卡片，显示额度和哪些入口在用。别人的服务器（比如买的家宽落地）点「导入外部出口」，粘贴 `vless://`（明文 TCP）或 `ss://` 分享链接，或者 3x-ui / Xray 的出站 JSON，一行一条；导入后和自建出口一样能设成默认、分流和备用，入口直接连它。商家换了地址就在出口抽屉里粘新链接，线路设置不变。改完立刻下发，节点热更新，现有连接不断。
-- **用户**：额度、到期日、每月重置日、可用入口，一个订阅链接。Stash / Clash / mihomo 拿到 Clash 配置，其他客户端拿到 vless:// anytls:// ss:// 通用链接。
+- **用户**：额度、到期日、每月重置日、可用入口，一个订阅链接。Stash / Clash / mihomo 拿到 Clash 配置，sing-box、Surge 拿到各自的完整配置。Loon 的订阅只能放节点，策略组和分流要另外导入一次完整配置：订阅链接后面加 `?format=loon`，以后节点跟着订阅自动更新。其他客户端拿到 vless:// anytls:// ss:// 通用链接。
 
 ### 额度怎么算
 

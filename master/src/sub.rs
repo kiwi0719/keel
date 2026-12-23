@@ -11,8 +11,11 @@
 //! - Stash: the same YAML minus mihomo-only keys.
 //! - sing-box (SFI / SFA / SFM): JSON for 1.12 and later.
 //! - Surge: a managed profile; Surge has no VLESS, so AnyTLS entries only.
-//! - anything else (v2rayN, NekoBox, Shadowrocket, Loon, ...): base64 share
-//!   links, routing left to the client.
+//! - Loon: a subscription there only ever holds nodes, so the app gets node
+//!   lines; `?format=loon` is the full config to import once, whose groups
+//!   list that node subscription.
+//! - anything else (v2rayN, NekoBox, Shadowrocket, ...): base64 share links,
+//!   routing left to the client.
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -172,7 +175,8 @@ struct Plan {
     /// setting), e.g. the backends of mini programs that ChinaMax lacks.
     direct_domains: Vec<String>,
     proxies: Vec<Proxy>,
-    /// This subscription's own URL, for Surge's managed profile.
+    /// This subscription's own URL without a query, for the formats that name
+    /// it (Surge's managed profile, Loon's node subscription).
     url: String,
 }
 
@@ -276,6 +280,15 @@ const CLASH_SETS: [(&str, &str); 5] = [
     ("ChinaMax", "Clash/ChinaMax/ChinaMax.list"),
 ];
 
+/// DNS here must not tell a mainland resolver which foreign sites a user
+/// visits. GEOIP,CN near the end of the rules resolves every domain no list
+/// matched, so the default `nameserver` is a foreign one and `respect-rules`
+/// sends its queries by the rules, i.e. through PROXY. Mainland resolvers see
+/// only the mainland lists (`nameserver-policy`, see `clash`), what goes DIRECT
+/// anyway, and the entries' own names. All are given by address: one given by
+/// name would itself have to be resolved to pick its route.
+///
+/// dns comes last, so `clash` can add its `nameserver-policy`.
 const MIHOMO_HEAD: &str = "mixed-port: 7890
 allow-lan: false
 mode: rule
@@ -294,15 +307,15 @@ dns:
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   default-nameserver: [223.5.5.5, 119.29.29.29]
-  nameserver: ['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query']
-  proxy-server-nameserver: ['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query']
-  fallback: ['tls://1.1.1.1:853', 'tls://8.8.8.8:853']
-  fallback-filter:
-    geoip: true
-    geoip-code: CN
-    ipcidr: [240.0.0.0/4]
+  respect-rules: true
+  nameserver: ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query']
+  proxy-server-nameserver: ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
+  direct-nameserver: ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
   fake-ip-filter: ['*.lan', '*.local', '*.arpa', 'localhost', 'time.*.com', 'ntp.*.com', '+.market.xiaomi.com', 'localhost.ptlogin2.qq.com', '*.msftncsi.com', 'www.msftconnecttest.com', 'challenges.cloudflare.com', '*.hcaptcha.com', '*.turnstile.com']
 ";
+
+/// Resolvers for domains the rules send DIRECT.
+const CN_DNS: &str = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']";
 
 const STASH_HEAD: &str = "mode: rule
 log-level: info
@@ -310,6 +323,12 @@ log-level: info
 
 fn clash(plan: &Plan, stash: bool) -> String {
     let mut y = String::from(if stash { STASH_HEAD } else { MIHOMO_HEAD });
+    if !stash {
+        let _ = write!(y, "  nameserver-policy:\n    'rule-set:ChinaMax,Apple': {CN_DNS}\n");
+        for d in &plan.direct_domains {
+            let _ = writeln!(y, "    '+.{d}': {CN_DNS}");
+        }
+    }
     y.push_str("proxies:\n");
     for p in &plan.proxies {
         let _ = write!(y, "  - name: {}\n    server: {}\n    port: {}\n    udp: true\n", q(&p.name), q(&p.server), p.port);
@@ -380,9 +399,11 @@ fn clash(plan: &Plan, stash: bool) -> String {
     // GEOIP,CN resolves a domain nothing above matched, and sends it DIRECT
     // when the address is in China. That is what catches the backends of mini
     // programs, on domains no list enumerates, where apps cannot be told apart
-    // (iOS). The price: every foreign domain the user visits is also looked up
-    // at the client's resolvers, domestic ones in mihomo and Surge. Apple (updates, iCloud, App Store) has mainland
-    // CDNs and is not in ChinaMax, so it goes direct by its own list.
+    // (iOS). The price: foreign domains no list has are looked up too. mihomo
+    // asks a foreign resolver through the proxy (MIHOMO_HEAD); Stash uses the
+    // app's own DNS settings, Surge and Loon a domestic resolver. Apple
+    // (updates, iCloud, App Store) has mainland CDNs and is not in ChinaMax, so
+    // it goes direct by its own list.
     let _ = write!(y, "  - RULE-SET,Apple,DIRECT,no-resolve\n  - RULE-SET,ChinaMax,DIRECT\n  - GEOIP,CN,DIRECT\n  - MATCH,{PROXY}\n");
     y
 }
@@ -490,7 +511,7 @@ fn surge_name(s: &str) -> String {
 fn surge(plan: &Plan) -> String {
     let list: Vec<&Proxy> = plan.proxies.iter().filter(|p| p.is_anytls()).collect();
     let mut s = format!(
-        "#!MANAGED-CONFIG {} interval=43200 strict=false\n\n[General]\nloglevel = notify\ndns-server = 223.5.5.5, 119.29.29.29\nencrypted-dns-server = https://dns.alidns.com/dns-query\nskip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 100.64.0.0/10, localhost, *.local\nexclude-simple-hostnames = true\n\n[Proxy]\n",
+        "#!MANAGED-CONFIG {}?format=surge interval=43200 strict=false\n\n[General]\nloglevel = notify\ndns-server = 223.5.5.5, 119.29.29.29\nencrypted-dns-server = https://dns.alidns.com/dns-query\nskip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 100.64.0.0/10, localhost, *.local\nexclude-simple-hostnames = true\n\n[Proxy]\n",
         plan.url
     );
     let mut names = Vec::new();
@@ -536,6 +557,100 @@ fn surge(plan: &Plan) -> String {
     s
 }
 
+// ---------- Loon ----------
+
+/// What the config calls the node subscription; its groups list this name.
+const LOON_SUB: &str = "keel";
+
+/// Loon node lines, one per proxy (https://nsloon.app/docs/Node/).
+fn loon_nodes(list: &[Proxy]) -> String {
+    let mut s = String::new();
+    for p in list {
+        // The same characters break a Loon line as a Surge one.
+        let name = surge_name(&p.name);
+        match &p.kind {
+            Kind::AnyTls { password, sni, verify, pin } => {
+                let _ = write!(s, "{name} = AnyTLS,{},{},\"{}\"", p.server, p.port, password.replace('"', ""));
+                if !sni.is_empty() {
+                    let _ = write!(s, ",sni={sni}");
+                }
+                s.push_str(",skip-cert-verify=false");
+                if !verify {
+                    if let Some((_, fp)) = pin {
+                        let _ = write!(s, ",tls-cert-sha256={fp}");
+                    }
+                }
+            }
+            Kind::Reality { uuid, sni, public_key, short_id, fp } => {
+                let _ = write!(s, "{name} = VLESS,{},{},\"{uuid}\",transport=tcp,flow=xtls-rprx-vision,public-key=\"{public_key}\"", p.server, p.port);
+                if !short_id.is_empty() {
+                    let _ = write!(s, ",short-id={short_id}");
+                }
+                // Loon knows only Chrome and Safari fingerprints.
+                let profile = if matches!(fp.as_str(), "safari" | "ios") { "safari-ios18" } else { "chrome" };
+                let _ = write!(s, ",over-tls=true,sni={sni},tls-profile={profile}");
+            }
+        }
+        s.push_str(",udp=true\n");
+    }
+    s
+}
+
+/// Full Loon config. The nodes stay in a subscription of their own, so Loon
+/// refreshes them without the config being imported again.
+///
+/// Loon tries every domain rule before any IP rule, and local rules before
+/// remote ones, whatever order they are written in.
+fn loon(plan: &Plan) -> String {
+    let mut s = String::from(
+        "[General]\nskip-proxy = 192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,localhost,*.local\nbypass-tun = 10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,224.0.0.0/4,255.255.255.255/32\ndns-server = 223.5.5.5,119.29.29.29\ndoh-server = https://dns.alidns.com/dns-query\n\n[Remote Proxy]\n",
+    );
+    let all = if plan.proxies.is_empty() {
+        "DIRECT"
+    } else {
+        let _ = writeln!(s, "{LOON_SUB} = {}?format=loon-nodes,udp=default,skip-cert-verify=default,enabled=true", plan.url);
+        LOON_SUB
+    };
+    s.push_str("\n[Proxy Group]\n");
+    for g in groups() {
+        let _ = writeln!(s, "{g} = select,{all}");
+    }
+    s.push_str("\n[Rule]\n");
+    for d in &plan.direct_domains {
+        let _ = writeln!(s, "DOMAIN-SUFFIX,{d},DIRECT");
+    }
+    s.push_str("DOMAIN,localhost,DIRECT\nDOMAIN-SUFFIX,local,DIRECT\n");
+    for c in &plan.direct {
+        let _ = writeln!(s, "{}", cidr_rule(c, "DIRECT"));
+    }
+    for (group, cidrs) in TG {
+        for c in cidrs {
+            let _ = writeln!(s, "{}", cidr_rule(c, group));
+        }
+    }
+    for c in PRIVATE_V4.iter().chain(&PRIVATE_V6) {
+        let _ = writeln!(s, "{}", cidr_rule(c, "DIRECT"));
+    }
+    let _ = write!(s, "GEOIP,CN,DIRECT\nFINAL,{PROXY}\n\n[Remote Rule]\n");
+    // The big lists keep their plain domains in a second file, *_Domain.
+    for (file, policy) in [
+        ("GlobalMedia/GlobalMedia", MEDIA),
+        ("GlobalMedia/GlobalMedia_Domain", MEDIA),
+        ("YouTube/YouTube", MEDIA),
+        ("OpenAI/OpenAI", AI),
+        ("Claude/Claude", AI),
+        ("Gemini/Gemini", AI),
+        ("Copilot/Copilot", AI),
+        ("Apple/Apple", "DIRECT"),
+        ("Apple/Apple_Domain", "DIRECT"),
+        ("ChinaMax/ChinaMax_Domain", "DIRECT"),
+    ] {
+        let tag = file.rsplit('/').next().unwrap_or(file);
+        let _ = writeln!(s, "{BM}/Loon/{file}.list,policy={policy},tag={tag},enabled=true");
+    }
+    s
+}
+
 // ---------- share links ----------
 
 fn share_links(list: &[Proxy]) -> String {
@@ -572,6 +687,8 @@ enum Format {
     Stash,
     SingBox,
     Surge,
+    Loon,
+    LoonNodes,
     Links,
 }
 
@@ -582,6 +699,8 @@ impl Format {
             "stash" => Format::Stash,
             "singbox" | "sing-box" => Format::SingBox,
             "surge" => Format::Surge,
+            "loon" => Format::Loon,
+            "loon-nodes" => Format::LoonNodes,
             "links" | "v2ray" | "base64" | "shadowrocket" => Format::Links,
             _ => return None,
         })
@@ -596,6 +715,9 @@ impl Format {
             Format::SingBox
         } else if has(&["surge"]) {
             Format::Surge
+        } else if has(&["loon/"]) {
+            // The app only asks by itself for a node subscription.
+            Format::LoonNodes
         } else if has(&["mihomo", "clash", "meta"]) {
             // Every Clash still maintained is mihomo underneath.
             Format::Mihomo
@@ -653,7 +775,7 @@ fn render(app: &App, token: &str, query: SubQuery, headers: &HeaderMap) -> Respo
     let format = query.format.as_deref().and_then(Format::parse).unwrap_or_else(|| Format::from_agent(&ua));
     let direct = db::get_setting(&app.reader(), "direct_cidrs").ok().flatten().map(|v| parse_cidrs(&v)).unwrap_or_default();
     let direct_domains = db::get_setting(&app.reader(), "direct_domains").ok().flatten().map(|v| parse_domains(&v)).unwrap_or_default();
-    let plan = Plan { direct, direct_domains, proxies: list, url: format!("{}/s/{token}?format=surge", api::base_url(app, headers)) };
+    let plan = Plan { direct, direct_domains, proxies: list, url: format!("{}/s/{token}", api::base_url(app, headers)) };
 
     let used = nodecfg::user_used(&world, &user, now());
     let mut info = format!("upload=0; download={used}; total={}", user.quota_bytes);
@@ -665,6 +787,8 @@ fn render(app: &App, token: &str, query: SubQuery, headers: &HeaderMap) -> Respo
         Format::Stash => ("text/yaml; charset=utf-8", ".yaml", clash(&plan, true)),
         Format::SingBox => ("application/json; charset=utf-8", ".json", singbox(&plan)),
         Format::Surge => ("text/plain; charset=utf-8", ".conf", surge(&plan)),
+        Format::Loon => ("text/plain; charset=utf-8", ".conf", loon(&plan)),
+        Format::LoonNodes => ("text/plain; charset=utf-8", "", loon_nodes(&plan.proxies)),
         Format::Links => ("text/plain; charset=utf-8", "", share_links(&plan.proxies)),
     };
     let mut extra: HashMap<&str, String> = HashMap::new();
@@ -735,7 +859,7 @@ mod tests {
                     port: 8443,
                 },
             ],
-            url: "https://panel.example.com/s/t?format=surge".into(),
+            url: "https://panel.example.com/s/t".into(),
         }
     }
 
@@ -746,6 +870,8 @@ mod tests {
         assert!(Format::from_agent("flclash/v0.8 clash.meta") == Format::Mihomo);
         assert!(Format::from_agent("sfi/1.12.0 (build 1; sing-box 1.12.0)") == Format::SingBox);
         assert!(Format::from_agent("surge ios/3245") == Format::Surge);
+        assert!(Format::from_agent("loon/1028 cfnetwork/3860.300.31 darwin/25.2.0") == Format::LoonNodes);
+        assert!(Format::parse("loon") == Some(Format::Loon));
         assert!(Format::from_agent("shadowrocket/2070 cfnetwork") == Format::Links);
         assert!(Format::from_agent("v2rayn/7.0") == Format::Links);
     }
@@ -817,10 +943,65 @@ mod tests {
     }
 
     #[test]
+    fn mihomo_dns_does_not_leak() {
+        let y = clash(&plan(), false);
+        let dns = &y[y.find("\ndns:\n").unwrap()..y.find("\nproxies:\n").unwrap()];
+        assert!(dns.contains("\n  respect-rules: true\n"));
+        // respect-rules needs it, or mihomo refuses the config.
+        assert!(dns.contains("\n  proxy-server-nameserver: ['https://223.5.5.5/"));
+        assert!(dns.contains("\n  nameserver: ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query']\n"));
+        assert!(!dns.contains("fallback"));
+        assert!(dns.contains("\n    'rule-set:ChinaMax,Apple': ['https://223.5.5.5/"));
+        assert!(dns.contains("\n    '+.mp.example.cn': ['https://223.5.5.5/"));
+        // The policy names rule sets that must exist.
+        assert!(y.contains("\n  ChinaMax:\n") && y.contains("\n  Apple:\n"));
+    }
+
+    #[test]
+    fn surge_profile_names_its_own_url() {
+        assert!(surge(&plan()).starts_with("#!MANAGED-CONFIG https://panel.example.com/s/t?format=surge interval="));
+    }
+
+    #[test]
+    fn loon_node_lines() {
+        let mut list = plan().proxies;
+        list.push(Proxy {
+            name: "自签".into(),
+            kind: Kind::AnyTls { password: "pw2".into(), sni: "b.example.com".into(), verify: false, pin: Some(("PEM".into(), "ab".repeat(32))) },
+            server: "192.0.2.2".into(),
+            port: 36100,
+        });
+        let want = [
+            "东京 · AnyTLS = AnyTLS,a.example.com,443,\"pw\",sni=a.example.com,skip-cert-verify=false,udp=true".to_string(),
+            "东京 · Reality = VLESS,192.0.2.1,8443,\"d0529668-8835-11ec-a8a3-0242ac120002\",transport=tcp,flow=xtls-rprx-vision,public-key=\"jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0\",short-id=0123abcd,over-tls=true,sni=www.example.com,tls-profile=chrome,udp=true".to_string(),
+            // Self-signed: pinned, never sent out as skip-cert-verify=true.
+            format!("自签 = AnyTLS,192.0.2.2,36100,\"pw2\",sni=b.example.com,skip-cert-verify=false,tls-cert-sha256={},udp=true", "ab".repeat(32)),
+        ];
+        assert_eq!(loon_nodes(&list).lines().collect::<Vec<_>>(), want);
+    }
+
+    #[test]
+    fn loon_config() {
+        let s = loon(&plan());
+        assert!(s.contains("\nkeel = https://panel.example.com/s/t?format=loon-nodes,"));
+        for g in groups() {
+            assert!(s.contains(&format!("\n{g} = select,keel\n")), "{g}");
+        }
+        assert!(s.contains("DOMAIN-SUFFIX,mp.example.cn,DIRECT"));
+        assert!(s.contains("IP-CIDR,203.0.113.7/32,DIRECT,no-resolve"));
+        assert!(s.contains("IP-CIDR,149.154.172.0/22,TG DC1/3 美国,no-resolve"));
+        assert!(s.contains("GlobalMedia_Domain.list,policy=流媒体,"));
+        // FINAL closes [Rule]; credentials stay in the node subscription.
+        assert!(s.contains("FINAL,PROXY\n\n[Remote Rule]"));
+        assert!(!s.contains("d0529668"));
+    }
+
+    #[test]
     fn empty_groups_fall_back_to_direct() {
         let p = Plan { direct: Vec::new(), direct_domains: Vec::new(), proxies: Vec::new(), url: String::new() };
         assert!(clash(&p, false).contains("proxies: [DIRECT]"));
         assert!(surge(&p).contains("PROXY = select, DIRECT"));
+        assert!(loon(&p).contains("PROXY = select,DIRECT"));
         assert!(singbox(&p).contains("\"direct\""));
     }
 
@@ -835,6 +1016,8 @@ mod tests {
         std::fs::write(format!("{dir}/stash.yaml"), clash(&p, true)).unwrap();
         std::fs::write(format!("{dir}/sing-box.json"), singbox(&p)).unwrap();
         std::fs::write(format!("{dir}/surge.conf"), surge(&p)).unwrap();
+        std::fs::write(format!("{dir}/loon.conf"), loon(&p)).unwrap();
+        std::fs::write(format!("{dir}/loon-nodes.txt"), loon_nodes(&p.proxies)).unwrap();
         std::fs::write(format!("{dir}/links.txt"), share_links(&p.proxies)).unwrap();
     }
 }
