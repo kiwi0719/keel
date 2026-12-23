@@ -73,6 +73,12 @@ pub fn period_label(ts: i64, offset_min: i64, day: u32, seq: i64) -> String {
     }
 }
 
+/// A unix time inside the period before the one containing `ts`.
+pub fn previous_period(ts: i64, offset_min: i64, day: u32) -> i64 {
+    let (y, m, d) = period_start(ts, offset_min, day);
+    days_from_civil(y, m, d) * 86_400 - offset_min * 60 - 1
+}
+
 /// Calendar month label for per-node monthly traffic.
 pub fn month_label(ts: i64, offset_min: i64) -> String {
     let (y, m, _) = local_date(ts, offset_min);

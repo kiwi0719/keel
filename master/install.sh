@@ -48,6 +48,20 @@ else
 	echo "/usr/local/bin/agent already exists and is not keel's; run 'keel-node agent' instead" >&2
 fi
 
+# Let the node have UDP receive buffers of up to 4 MiB: with the usual limit of
+# 208 KiB a small machine loses packets when QUIC sends a burst. Only ever
+# raised; containers that may not change it go without.
+RMEM=4194304
+CUR=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo "$RMEM")
+if [ "$CUR" -lt "$RMEM" ]; then
+	if sysctl -w "net.core.rmem_max=$RMEM" >/dev/null 2>&1; then
+		mkdir -p /etc/sysctl.d
+		echo "net.core.rmem_max = $RMEM" >/etc/sysctl.d/90-keel-node.conf
+	else
+		echo "could not raise net.core.rmem_max; UDP may lose packets in bursts" >&2
+	fi
+fi
+
 umask 077
 printf 'KEEL_TOKEN=%s\n' "$TOKEN" >/etc/keel/token.env
 ARGS="-master $MASTER -c /etc/keel/node.json -state /var/lib/keel/usage.json"

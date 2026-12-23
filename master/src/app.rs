@@ -4,7 +4,7 @@
 use axum::extract::ws::Message;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -40,28 +40,30 @@ struct SyncRequests {
     nodes: BTreeSet<i64>,
 }
 
-/// What reports are checked against: each node's allowed counter names and
-/// the timezone, read once instead of per report. Dropped whenever a sync is
-/// requested, so an edit takes effect on the next report.
+/// What reports are checked against: each node's allowed counter names with
+/// their periods and the timezone, read once instead of per report. Dropped
+/// whenever a sync is requested (every 30 s at the latest), so an edit or a
+/// new period takes effect on the next report.
 static REPORT_CONTEXT: Mutex<Option<ReportContext>> = Mutex::new(None);
 
 struct ReportContext {
     tz: i64,
-    allowed: HashMap<i64, Arc<HashSet<String>>>,
+    allowed: HashMap<i64, Arc<HashMap<String, Vec<String>>>>,
 }
 
-fn report_context(conn: &Connection, node_id: i64) -> (Arc<HashSet<String>>, i64) {
+fn report_context(conn: &Connection, node_id: i64, ts: i64) -> (Arc<HashMap<String, Vec<String>>>, i64) {
     let mut cache = REPORT_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = cache.get_or_insert_with(|| ReportContext {
         tz: db::get_setting(conn, "tz_offset").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(480),
         allowed: HashMap::new(),
     });
+    let tz = ctx.tz;
     let allowed = ctx
         .allowed
         .entry(node_id)
-        .or_insert_with(|| Arc::new(db::node_counters(conn, node_id).unwrap_or_default()))
+        .or_insert_with(|| Arc::new(db::node_counters(conn, node_id, ts, tz).unwrap_or_default()))
         .clone();
-    (allowed, ctx.tz)
+    (allowed, tz)
 }
 
 /// Each user's (used_base, used_self) in a node config; a figure the config
@@ -348,13 +350,15 @@ impl App {
     pub fn on_report(&self, node_id: i64, report: Report) {
         let ts = now();
         let conn = self.db();
-        // A node may only report the counters the master gave it, with sane
-        // values: anything else could block or free other nodes' users.
-        let (allowed, tz) = report_context(&conn, node_id);
+        // A node may only report the counters the master gave it, under the
+        // periods it gave them, with sane values: anything else could block or
+        // free other nodes' users, or fill the database.
+        let (allowed, tz) = report_context(&conn, node_id, ts);
         let rows: Vec<(String, String, i64, i64)> = report
             .users
             .iter()
-            .filter(|u| allowed.contains(&u.name) && !u.period.is_empty() && u.period.len() <= 32)
+            .filter(|u| allowed.get(&u.name).is_some_and(|periods| periods.contains(&u.period)))
+            .take(allowed.len())
             .map(|u| (u.name.clone(), u.period.clone(), u.up.clamp(0, MAX_COUNTER), u.down.clamp(0, MAX_COUNTER)))
             .collect();
         if let Err(e) = db::store_usage(&conn, node_id, &rows, ts) {
@@ -365,12 +369,12 @@ impl App {
         l.last_seen = ts;
         // Only the node's own counters: a delta report merges into what is
         // there, so made-up names would otherwise pile up.
-        let conns = report.users.iter().filter(|u| allowed.contains(&u.name)).map(|u| (u.name.clone(), u.conns.clamp(0, MAX_CONNS)));
+        let conns = report.users.iter().filter(|u| allowed.contains_key(&u.name)).map(|u| (u.name.clone(), u.conns.clamp(0, MAX_CONNS)));
         if report.full {
             l.conns = conns.collect();
         } else {
             l.conns.extend(conns);
-            l.conns.retain(|name, _| allowed.contains(name));
+            l.conns.retain(|name, _| allowed.contains_key(name));
         }
         l.outbounds = report.outbounds.iter().map(|o| (o.tag.clone(), o.clone())).collect();
         if !report.dest_probes.is_empty() {

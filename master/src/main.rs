@@ -22,10 +22,16 @@ use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::Router;
-use std::net::SocketAddr;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::Notify;
 use tower::ServiceExt;
 
 use app::{App, TlsInfo};
@@ -378,51 +384,114 @@ fn router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
-/// Connections served at once, and from one address. Each costs a file
-/// descriptor; without caps idle sockets alone could use up the process limit.
+/// Connections served at once, and from one address (an IPv6 /64 counts as
+/// one: a subscriber line usually has it whole). Each costs a file descriptor;
+/// without caps idle sockets alone could use up the process limit.
 const MAX_CONNS: usize = 512;
 const MAX_CONNS_PER_IP: usize = 32;
 /// A request's headers must arrive within this, also between keep-alive requests.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// And its body within this.
+const BODY_TIMEOUT: Duration = Duration::from_secs(20);
+/// A client that takes none of an answer for this long is dropped.
+const WRITE_STALL: Duration = Duration::from_secs(30);
 
-static PER_IP: Mutex<Option<std::collections::HashMap<std::net::IpAddr, usize>>> = Mutex::new(None);
-
-/// Holds one per-address connection slot until dropped.
-struct IpSlot(std::net::IpAddr);
-
-impl IpSlot {
-    fn take(ip: std::net::IpAddr) -> Option<IpSlot> {
-        let mut m = PER_IP.lock().unwrap_or_else(|e| e.into_inner());
-        let n = m.get_or_insert_with(Default::default).entry(ip).or_insert(0);
-        if *n >= MAX_CONNS_PER_IP {
-            return None;
-        }
-        *n += 1;
-        Some(IpSlot(ip))
-    }
+/// The open connections. When there are `max`, a new one takes the place of
+/// the oldest: requests take well under a second, so whoever has been here
+/// longest is most likely only holding the place. Node channels are not
+/// counted: their connection leaves with the upgrade.
+struct Conns {
+    max: usize,
+    max_per_ip: usize,
+    table: Mutex<ConnTable>,
 }
 
-impl Drop for IpSlot {
-    fn drop(&mut self) {
-        let mut m = PER_IP.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = m.as_mut() {
-            if let Some(n) = m.get_mut(&self.0) {
+#[derive(Default)]
+struct ConnTable {
+    next: u64,
+    /// By age: the first is the oldest.
+    open: BTreeMap<u64, (Option<IpAddr>, Arc<Notify>)>,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl ConnTable {
+    fn remove(&mut self, id: u64) -> Option<Arc<Notify>> {
+        let (ip, evict) = self.open.remove(&id)?;
+        if let Some(ip) = ip {
+            if let Some(n) = self.per_ip.get_mut(&ip) {
                 *n -= 1;
                 if *n == 0 {
-                    m.remove(&self.0);
+                    self.per_ip.remove(&ip);
                 }
             }
         }
+        Some(evict)
     }
 }
 
-/// Accepts connections for both modes. Behind -no-tls every connection comes
-/// from the reverse proxy, so only the global cap applies there.
+/// One connection's place, held until dropped.
+struct ConnSlot {
+    conns: Arc<Conns>,
+    id: u64,
+    /// Notified when the place went to a newer connection.
+    evicted: Arc<Notify>,
+}
+
+impl Conns {
+    fn new(max: usize, max_per_ip: usize) -> Arc<Conns> {
+        Arc::new(Conns { max, max_per_ip, table: Mutex::default() })
+    }
+
+    fn table(&self) -> std::sync::MutexGuard<'_, ConnTable> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A place for a new connection; None when its address has its share.
+    /// `ip` is None behind a reverse proxy, where every connection has the
+    /// proxy's address and only the total counts.
+    fn open(self: &Arc<Self>, ip: Option<IpAddr>) -> Option<ConnSlot> {
+        let ip = ip.map(ip_key);
+        let mut t = self.table();
+        if let Some(ip) = ip {
+            let n = t.per_ip.entry(ip).or_insert(0);
+            if *n >= self.max_per_ip {
+                return None;
+            }
+            *n += 1;
+        }
+        if t.open.len() >= self.max {
+            if let Some(oldest) = t.open.keys().next().copied() {
+                if let Some(evict) = t.remove(oldest) {
+                    evict.notify_one();
+                }
+            }
+        }
+        t.next += 1;
+        let (id, evicted) = (t.next, Arc::new(Notify::new()));
+        t.open.insert(id, (ip, evicted.clone()));
+        Some(ConnSlot { conns: self.clone(), id, evicted })
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.conns.table().remove(self.id);
+    }
+}
+
+/// What connections are counted under: the address, or an IPv6 one's /64.
+fn ip_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+        v4 => v4,
+    }
+}
+
+/// Accepts connections for both modes.
 async fn serve(listener: tokio::net::TcpListener, tls: Option<Arc<rustls::ServerConfig>>, router: Router) {
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
-    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS));
+    let conns = Conns::new(MAX_CONNS, MAX_CONNS_PER_IP);
     loop {
-        let permit = slots.clone().acquire_owned().await.expect("semaphore never closes");
         let (tcp, peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
@@ -431,24 +500,22 @@ async fn serve(listener: tokio::net::TcpListener, tls: Option<Arc<rustls::Server
                 continue;
             }
         };
-        let ip_slot = if acceptor.is_some() {
-            match IpSlot::take(peer.ip()) {
-                Some(s) => Some(s),
-                None => continue,
-            }
-        } else {
-            None
-        };
+        let Some(slot) = conns.open(acceptor.is_some().then(|| peer.ip())) else { continue };
         let acceptor = acceptor.clone();
         let router = router.clone();
         tokio::spawn(async move {
-            let _held = (permit, ip_slot);
-            match acceptor {
-                Some(a) => {
-                    let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), a.accept(tcp)).await else { return };
-                    serve_conn(tls, peer, router).await
+            let work = async {
+                match acceptor {
+                    Some(a) => {
+                        let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), a.accept(tcp)).await else { return };
+                        serve_conn(tls, peer, router).await
+                    }
+                    None => serve_conn(tcp, peer, router).await,
                 }
-                None => serve_conn(tcp, peer, router).await,
+            };
+            tokio::select! {
+                _ = work => {}
+                _ = slot.evicted.notified() => {}
             }
         });
     }
@@ -458,16 +525,98 @@ async fn serve_conn<S>(io: S, peer: SocketAddr, router: Router)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let service = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
+    let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+        let mut req = req.map(|body| TimedBody { body, deadline: Box::pin(tokio::time::sleep(BODY_TIMEOUT)) });
         req.extensions_mut().insert(ConnectInfo(peer));
         router.clone().oneshot(req)
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
-        .serve_connection(hyper_util::rt::TokioIo::new(io), service)
+        .serve_connection(hyper_util::rt::TokioIo::new(StallGuard { io, stalled: None }), service)
         .with_upgrades()
         .await;
+}
+
+/// A request body that fails once its deadline passed before its end.
+struct TimedBody<B> {
+    body: B,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<B> hyper::body::Body for TimedBody<B>
+where
+    B: hyper::body::Body + Unpin,
+    B::Error: Into<axum::BoxError>,
+{
+    type Data = B::Data;
+    type Error = axum::BoxError;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<hyper::body::Frame<B::Data>, axum::BoxError>>> {
+        if let Poll::Ready(frame) = Pin::new(&mut self.body).poll_frame(cx) {
+            return Poll::Ready(frame.map(|f| f.map_err(Into::into)));
+        }
+        match self.deadline.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Some(Err("the request body took too long".into()))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// A connection whose writes fail once the peer took nothing for WRITE_STALL.
+struct StallGuard<S> {
+    io: S,
+    stalled: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> StallGuard<S> {
+    fn check<T>(&mut self, cx: &mut Context<'_>, result: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
+        if result.is_ready() {
+            self.stalled = None;
+            return result;
+        }
+        let stalled = self.stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(WRITE_STALL)));
+        match stalled.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(std::io::ErrorKind::TimedOut.into())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for StallGuard<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for StallGuard<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.check(cx, result)
+    }
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[std::io::IoSlice<'_>]) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.check(cx, result)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let result = Pin::new(&mut self.io).poll_flush(cx);
+        self.check(cx, result)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let result = Pin::new(&mut self.io).poll_shutdown(cx);
+        self.check(cx, result)
+    }
 }
 
 #[tokio::main]
@@ -619,4 +768,46 @@ async fn terminate() {
 #[cfg(not(unix))]
 async fn terminate() {
     std::future::pending::<()>().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evicted(slot: &ConnSlot) -> bool {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async { tokio::time::timeout(Duration::from_millis(1), slot.evicted.notified()).await.is_ok() })
+    }
+
+    #[test]
+    fn a_full_table_drops_the_oldest() {
+        let conns = Conns::new(3, 2);
+        let ip = |s: &str| Some(s.parse().unwrap());
+        let a = conns.open(ip("192.0.2.1")).unwrap();
+        let b = conns.open(ip("192.0.2.1")).unwrap();
+        assert!(conns.open(ip("192.0.2.1")).is_none(), "an address has its share");
+        assert!(conns.open(ip("::ffff:192.0.2.1")).is_none(), "however it is written");
+        let c = conns.open(ip("192.0.2.2")).unwrap();
+        let d = conns.open(ip("192.0.2.3")).unwrap();
+        assert!(evicted(&a) && !evicted(&b) && !evicted(&c) && !evicted(&d));
+        // The evicted one no longer counts, and its drop changes nothing.
+        drop(a);
+        assert_eq!(conns.table().open.len(), 3);
+        drop((b, c, d));
+        assert!(conns.table().open.is_empty() && conns.table().per_ip.is_empty());
+    }
+
+    #[test]
+    fn an_ipv6_64_is_one_address() {
+        let conns = Conns::new(10, 1);
+        let _a = conns.open(Some("2001:db8:1:2::1".parse().unwrap())).unwrap();
+        assert!(conns.open(Some("2001:db8:1:2:ffff::9".parse().unwrap())).is_none());
+        assert!(conns.open(Some("2001:db8:1:3::1".parse().unwrap())).is_some());
+        // Behind a proxy only the total counts.
+        let held: Vec<_> = (0..5).map(|_| conns.open(None).unwrap()).collect();
+        assert_eq!(held.len(), 5);
+    }
 }

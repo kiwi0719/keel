@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::db::{Exit, Node, User, World};
-use crate::period::period_label;
+use crate::period::{period_label, previous_period};
 use crate::util::exit_key;
 
 pub const SS_METHOD: &str = "2022-blake3-aes-128-gcm";
@@ -49,12 +49,26 @@ pub fn counter_exit(name: &str) -> Option<i64> {
 }
 
 pub fn user_period(w: &World, u: &User, now: i64) -> String {
-    let base = period_label(now, w.tz, u.reset_day as u32, 0);
-    if u.reset_seq > 0 && u.reset_period == base {
-        format!("{base}#{}", u.reset_seq)
+    counter_period(now, w.tz, u.reset_day, &u.reset_period, u.reset_seq)
+}
+
+/// The label a counter has at `now`: its period, with the number of manual
+/// resets if there were any in it.
+fn counter_period(now: i64, tz: i64, reset_day: i64, reset_period: &str, reset_seq: i64) -> String {
+    let base = period_label(now, tz, reset_day as u32, 0);
+    if reset_seq > 0 && reset_period == base {
+        format!("{base}#{reset_seq}")
     } else {
         base
     }
+}
+
+/// The labels a node may report a counter under: the current one and the one
+/// before it, which it uses until the new config reaches it. Every label is a
+/// row kept for months, so a node must not get to invent them.
+pub fn accepted_periods(now: i64, tz: i64, reset_day: i64, reset_period: &str, reset_seq: i64) -> Vec<String> {
+    let before = previous_period(now, tz, reset_day as u32);
+    [now, before].iter().map(|ts| counter_period(*ts, tz, reset_day, reset_period, reset_seq)).collect()
 }
 
 pub fn user_used(w: &World, u: &User, now: i64) -> i64 {
@@ -323,7 +337,9 @@ fn exit(w: &World, node: &Node, secret: &str, now: i64) -> Value {
         for e in &exits {
             let name = exit_counter(entry.id, e.id);
             let period = exit_period(w, e, now);
-            let mut v = json!({"name": name, "ss_key": exit_key(secret, &entry.key_salt, entry.id, e.id), "period": period});
+            // shared: all of the entry's users come in as this one, so the
+            // node must not hold them to one user's connection limit.
+            let mut v = json!({"name": name, "ss_key": exit_key(secret, &entry.key_salt, entry.id, e.id), "period": period, "shared": true});
             if e.quota_bytes > 0 {
                 // Each exit port has one monthly quota shared by all entries:
                 // every entry's counter carries what the others used.
@@ -379,6 +395,65 @@ mod tests {
         node.reality_dest = "10.0.0.5:8443".into();
         let list = dest_candidates(&node);
         assert!(list.ends_with(&["a.example:443".to_string(), "10.0.0.5:8443".to_string()]));
+    }
+
+    #[test]
+    fn periods_a_node_may_report() {
+        let day = |y, m, d| crate::period::days_from_civil(y, m, d) * 86_400;
+        assert_eq!(accepted_periods(day(2026, 12, 23), 0, 1, "", 0), ["2026-12-01", "2026-11-01"]);
+        assert_eq!(accepted_periods(day(2026, 1, 5), 0, 31, "", 0), ["2025-12-31", "2025-11-30"]);
+        // A manual reset counts only in the period it was made in.
+        assert_eq!(accepted_periods(day(2026, 12, 23), 0, 1, "2026-12-01", 2), ["2026-12-01#2", "2026-11-01"]);
+        assert_eq!(accepted_periods(day(2026, 12, 23), 0, 1, "2026-11-01", 3), ["2026-12-01", "2026-11-01#3"]);
+        // Right after midnight in the panel's time zone (UTC+8).
+        assert_eq!(accepted_periods(day(2026, 12, 1) - 8 * 3600, 480, 1, "", 0), ["2026-12-01", "2026-11-01"]);
+    }
+
+    #[test]
+    fn only_an_exits_users_are_shared() {
+        let node = |id: i64, role: &str| Node { id, role: role.into(), ..Node::default() };
+        let mut w = World::default();
+        w.nodes = vec![node(1, "entry"), node(2, "exit")];
+        w.exits = vec![Exit {
+            id: 5,
+            node_id: 2,
+            name: String::new(),
+            port: 20000,
+            pub_port: 0,
+            psk: String::new(),
+            quota_bytes: 0,
+            reset_day: 1,
+            udp_over_tcp: false,
+            sort: 0,
+            kind: "ss".into(),
+            server: String::new(),
+            uuid: String::new(),
+            method: String::new(),
+            tls_sni: String::new(),
+            vless_opts: String::new(),
+        }];
+        w.users = vec![User {
+            id: 7,
+            name: "u".into(),
+            plan: String::new(),
+            quota_bytes: 0,
+            expire_at: 0,
+            reset_day: 1,
+            reset_period: String::new(),
+            reset_seq: 0,
+            enabled: true,
+            anytls_password: "pw".into(),
+            uuid: "00000000-0000-4000-8000-000000000000".into(),
+            ss_key: String::new(),
+            sub_token: "t".into(),
+            per_entry: false,
+        }];
+        w.user_entries.insert(7, vec![1]);
+        let on_exit = build(&w, &w.nodes[1], "s", &[], 0);
+        assert_eq!((on_exit["users"][0]["name"].as_str(), on_exit["users"][0]["shared"].as_bool()), (Some("n1x5"), Some(true)));
+        let on_entry = build(&w, &w.nodes[0], "s", &[], 0);
+        assert_eq!(on_entry["users"][0]["name"], "u7");
+        assert!(on_entry["users"][0].get("shared").is_none(), "a person keeps the per-user limit");
     }
 
     #[test]

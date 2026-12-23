@@ -648,6 +648,7 @@ function destLine(n) {
   if (!list.length) return n.online ? '<div class="field full small muted">伪装站延迟：节点还在测（每 10 分钟一轮）</div>' : '';
   const chip = d => {
     const down = d.loss_pct >= 100, name = destHost(d.host);
+    if (relaysOthers(name)) return `<span class="chip small-chip" aria-disabled="true" style="opacity:.6" title="它的地址上有别人的网站，会让节点变成公开中继">${esc(name)} <b>不要用</b></span>`;
     const label = `${esc(d.host.endsWith(':443') ? name : d.host)} <b>${down ? '不通' : Math.round(d.latency_ms) + ' ms'}</b>`;
     return isName(name) && !down
       ? `<button type="button" class="chip small-chip" data-act="dest-pick" data-v="${esc(d.host)}">${label}</button>`
@@ -658,9 +659,17 @@ function destLine(n) {
 }
 function destHost(hostPort) { return hostPort.replace(/:\d+$/, '').replace(/^\[|\]$/g, ''); }
 function isName(host) { return /[a-z]/i.test(host) && !host.includes(':'); }
+// A site whose address also serves everyone else's sites. Strangers are
+// relayed to dest whatever site they ask for, so borrowing it makes the entry
+// an open relay to all of them.
+function relaysOthers(host) { return /(^|\.)cloudflare\.com$/i.test(host); }
+function relayWarning(n) {
+  const host = n.reality_dest ? destHost(n.reality_dest) : (n.reality_sni || '').split(',')[0];
+  return relaysOthers(host) ? `<p class="err full" style="margin:0">伪装站 ${esc(host)} 要换掉：Cloudflare 的地址上有所有用它的网站，任何人都能借这台节点访问它们，流量算你的。换成下面的其他站，换完让用户更新订阅。</p>` : '';
+}
 // The fastest site the entry reached, as host:port; undefined if none.
 function fastestDest(n) {
-  const ok = (n.dest_latency || []).filter(d => d.loss_pct < 100 && isName(destHost(d.host)));
+  const ok = (n.dest_latency || []).filter(d => d.loss_pct < 100 && isName(destHost(d.host)) && !relaysOthers(destHost(d.host)));
   ok.sort((a, b) => a.latency_ms - b.latency_ms);
   return ok.length ? ok[0].host : undefined;
 }
@@ -738,6 +747,7 @@ function nodeDrawer(d) {
         </div>
         ${proto('vless_on', 'VLESS Reality', 'Vision · 伪装 ' + esc(sni0), 'vless_port', n.vless_port)}
         <div class="fields two proto-opts">
+          ${relayWarning(n)}
           ${field('SNI（多个用逗号隔开，第一个给订阅）', 'reality_sni', n.reality_sni, { full: true })}
           ${field('目标 dest', 'reality_dest', n.reality_dest, { placeholder: '留空自动' })}
           ${destLine(n)}

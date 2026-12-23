@@ -833,6 +833,7 @@ pub async fn delete_node(State(app): State<Arc<App>>, Path(id): Path<i64>) -> Ap
             forget_exit(&tx, e).map_err(internal)?;
         }
         tx.execute("DELETE FROM nodes WHERE id=?1", [id]).map_err(internal)?;
+        db::trim_usage(&tx, id, now(), tz_of(&tx)).map_err(internal)?;
         tx.commit().map_err(internal)?;
     }
     app.kick(id);

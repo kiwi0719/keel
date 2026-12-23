@@ -236,6 +236,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             params![id, label, desc, list, i as i64],
         )?;
     }
+    replace_relay_dests(&conn)?;
     Ok(conn)
 }
 
@@ -773,7 +774,7 @@ pub fn insert_node(conn: &Connection, role: &str, code: &str, name: &str, now: i
         let (private, public) = crate::util::reality_keypair();
         // Different entries borrow different sites, so the same camouflage
         // does not mark every keel entry. All serve TLS 1.3 with X25519.
-        let dest = REALITY_DESTS[crate::util::random_bytes(1)[0] as usize % REALITY_DESTS.len()];
+        let dest = random_dest();
         let anytls_port = crate::util::random_port(&[]);
         let vless_port = crate::util::random_port(&[anytls_port]);
         conn.execute(
@@ -797,7 +798,36 @@ pub fn insert_node(conn: &Connection, role: &str, code: &str, name: &str, now: i
 /// mirrors the site's records and gives up on a longer one (`realitySize` in
 /// third_party/utls/reality.go), so every client is dropped. www.microsoft.com
 /// is not here for that reason: its Certificate record is about 8.3 KB.
-pub const REALITY_DESTS: &[&str] = &["www.apple.com", "www.amazon.com", "www.cloudflare.com", "www.samsung.com", "www.nvidia.com"];
+///
+/// Nor may a site's address serve other people's sites: whoever is not a
+/// client is relayed to it as they are, any SNI included. www.cloudflare.com
+/// answers for every site behind Cloudflare, which made the entry an open
+/// relay to all of them, on no user's quota.
+pub const REALITY_DESTS: &[&str] = &["www.apple.com", "www.amazon.com", "www.samsung.com", "www.nvidia.com"];
+
+/// Gives entries that were assigned www.cloudflare.com (see REALITY_DESTS)
+/// another site while VLESS is off and no client uses it. Where VLESS is on,
+/// clients would lose the entry until they refresh their subscription: the
+/// panel tells the admin instead.
+fn replace_relay_dests(conn: &Connection) -> rusqlite::Result<()> {
+    let ids: Vec<i64> = conn
+        .prepare(
+            "SELECT id FROM nodes WHERE role='entry' AND vless_on=0 AND reality_sni='www.cloudflare.com'
+             AND reality_dest IN ('','www.cloudflare.com:443')",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in ids {
+        let dest = random_dest();
+        conn.execute("UPDATE nodes SET reality_sni=?1, reality_dest=?2 WHERE id=?3", params![dest, format!("{dest}:443"), id])?;
+        eprintln!("node {id}: REALITY site changed from www.cloudflare.com to {dest} (VLESS is off there)");
+    }
+    Ok(())
+}
+
+fn random_dest() -> &'static str {
+    REALITY_DESTS[crate::util::random_bytes(1)[0] as usize % REALITY_DESTS.len()]
+}
 
 /// A new user never gets a deleted user's id: usage is stored by the
 /// counter name u<id>, which would carry over.
@@ -810,15 +840,34 @@ pub fn insert_user(conn: &Connection, name: &str, now: i64) -> rusqlite::Result<
     Ok(id)
 }
 
-/// Counter names a node may report: the users the master gives an entry,
-/// or the per-entry counters of an exit node's own ports.
-pub fn node_counters(conn: &Connection, node: i64) -> rusqlite::Result<std::collections::HashSet<String>> {
+/// The counters a node may report, each with the periods it may report them
+/// under (nodecfg::accepted_periods): the users the master gives an entry, or
+/// the per-entry counters of an exit node's own ports.
+pub fn node_counters(conn: &Connection, node: i64, now: i64, tz: i64) -> rusqlite::Result<HashMap<String, Vec<String>>> {
     let mut st = conn.prepare(
-        "SELECT 'u' || user_id FROM user_entries WHERE node_id=?1
-         UNION SELECT 'n' || n.id || 'x' || e.id FROM exits e, nodes n WHERE e.node_id=?1 AND n.role='entry'",
+        "SELECT 'u' || u.id, u.reset_day, u.reset_period, u.reset_seq FROM user_entries ue JOIN users u ON u.id=ue.user_id WHERE ue.node_id=?1
+         UNION ALL SELECT 'n' || n.id || 'x' || e.id, e.reset_day, '', 0 FROM exits e, nodes n WHERE e.node_id=?1 AND n.role='entry'",
     )?;
-    let rows = st.query_map([node], |r| r.get::<_, String>(0))?;
+    let rows = st.query_map([node], |r| {
+        let (day, period, seq): (i64, String, i64) = (r.get(1)?, r.get(2)?, r.get(3)?);
+        Ok((r.get(0)?, crate::nodecfg::accepted_periods(now, tz, day, &period, seq)))
+    })?;
     rows.collect()
+}
+
+/// Drops a deleted node's usage rows except those of a period some counter is
+/// in now or was in last: only they still count towards a user's or an exit's
+/// total.
+pub fn trim_usage(conn: &Connection, node: i64, now: i64, tz: i64) -> rusqlite::Result<()> {
+    let mut keep = std::collections::BTreeSet::new();
+    let mut st = conn.prepare("SELECT reset_day, reset_period, reset_seq FROM users UNION SELECT reset_day, '', 0 FROM exits")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))? {
+        let (day, period, seq) = row?;
+        keep.extend(crate::nodecfg::accepted_periods(now, tz, day, &period, seq));
+    }
+    let keep = serde_json::to_string(&keep).unwrap_or_else(|_| "[]".into());
+    conn.execute("DELETE FROM usage WHERE node_id=?1 AND period NOT IN (SELECT value FROM json_each(?2))", params![node, keep])?;
+    Ok(())
 }
 
 /// Stores the absolute counters from a node report. Within a period they only
@@ -862,6 +911,9 @@ pub fn node_months(conn: &Connection, month: &str) -> rusqlite::Result<HashMap<i
 
 pub fn prune(conn: &Connection, now: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM usage WHERE updated < ?1", [now - 400 * 86_400])?;
+    // Not a label period_label makes: a node made it up, before reports were
+    // checked for that.
+    conn.execute("DELETE FROM usage WHERE period NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'", [])?;
     conn.execute("DELETE FROM sessions WHERE expires < ?1", [now])?;
     Ok(())
 }
@@ -992,6 +1044,49 @@ mod tests {
         assert_eq!(read(&conn), (11, 25, 400));
         store_usage(&conn, 1, &row(1, 1), 500).unwrap(); // both lower: nothing changes
         assert_eq!(read(&conn), (11, 25, 400));
+        drop(conn);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn nodes_report_only_periods_they_were_given() {
+        let path = std::env::temp_dir().join(format!("keel-db-test-{}-{}.db", std::process::id(), random_hex(4)));
+        let conn = open(&path).unwrap();
+        let now = crate::period::days_from_civil(2026, 12, 23) * 86_400;
+        let (entry, exit) = (insert_node(&conn, "entry", "A", "a", now).unwrap(), insert_node(&conn, "exit", "B", "b", now).unwrap());
+        conn.execute("INSERT INTO exits(id,node_id,name,port,psk,reset_day) VALUES(7,?1,'x',1,'k',5)", [exit]).unwrap();
+        let user = insert_user(&conn, "u", now).unwrap();
+        conn.execute("INSERT INTO user_entries(user_id,node_id) VALUES(?1,?2)", [user, entry]).unwrap();
+        let of = |node| node_counters(&conn, node, now, 0).unwrap();
+        assert_eq!(of(entry), HashMap::from([(format!("u{user}"), vec!["2026-12-01".to_string(), "2026-11-01".into()])]));
+        assert_eq!(of(exit), HashMap::from([(format!("n{entry}x7"), vec!["2026-12-05".to_string(), "2026-11-05".into()])]));
+
+        // Deleting a node keeps what still counts and drops the rest.
+        let rows: Vec<_> = ["2026-12-01", "2026-11-01", "2026-01-01", "made-up"].map(|p| (format!("u{user}"), p.to_string(), 1, 1)).into();
+        store_usage(&conn, entry, &rows, now).unwrap();
+        store_usage(&conn, exit, &rows[3..], now).unwrap();
+        trim_usage(&conn, entry, now, 0).unwrap();
+        let left = || -> Vec<(i64, String)> {
+            let mut st = conn.prepare("SELECT node_id, period FROM usage ORDER BY node_id, period").unwrap();
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        assert_eq!(left(), [(entry, "2026-11-01".into()), (entry, "2026-12-01".into()), (exit, "made-up".into())]);
+        prune(&conn, now).unwrap();
+        assert_eq!(left(), [(entry, "2026-11-01".into()), (entry, "2026-12-01".into())]);
+
+        // An entry that got www.cloudflare.com gets another site, unless
+        // clients use it.
+        let site = |on: i64| {
+            conn.execute("UPDATE nodes SET reality_sni='www.cloudflare.com', reality_dest='www.cloudflare.com:443', vless_on=?1 WHERE id=?2", [on, entry]).unwrap();
+            replace_relay_dests(&conn).unwrap();
+            node_by_id(&conn, entry).unwrap().unwrap()
+        };
+        assert_eq!(site(1).reality_sni, "www.cloudflare.com");
+        let n = site(0);
+        assert!(REALITY_DESTS.contains(&n.reality_sni.as_str()) && n.reality_dest == format!("{}:443", n.reality_sni));
         drop(conn);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

@@ -68,48 +68,87 @@ impl Proxy {
 /// host: a domain with an A record.
 fn v4_server(n: &Node, resolve: &dyn Fn(&str) -> Option<Ipv4Addr>) -> Option<(String, Option<String>)> {
     let addr = n.address().trim();
+    if let Some(name) = host_domain(n) {
+        return Some((resolve(name).map_or_else(|| name.to_string(), |v| v.to_string()), Some(name.to_string())));
+    }
     match addr.parse::<IpAddr>() {
-        _ if addr.is_empty() => None,
         Ok(IpAddr::V4(v)) => Some((v.to_string(), None)),
-        Ok(IpAddr::V6(_)) => None,
-        // "[2001:db8::1]" and the like: not a domain either.
-        Err(_) if addr.contains(':') => None,
-        Err(_) => Some((resolve(addr).map_or_else(|| addr.to_string(), |v| v.to_string()), Some(addr.to_string()))),
+        _ => None,
     }
 }
 
-/// How long an answer from `resolve_v4` is reused, and how long a lookup may
-/// take before the last answer (or the domain itself) is used instead.
+/// The entry's address when it is a domain: not empty, an IP address, or
+/// "[2001:db8::1]" and the like.
+fn host_domain(n: &Node) -> Option<&str> {
+    let addr = n.address().trim();
+    (!addr.is_empty() && !addr.contains(':') && addr.parse::<IpAddr>().is_err()).then_some(addr)
+}
+
+/// How long an answer is reused, how long a failed lookup is not repeated,
+/// and how long lookups may take before the last answer (or the domain
+/// itself) is used instead.
 const V4_TTL: Duration = Duration::from_secs(300);
+const V4_RETRY: Duration = Duration::from_secs(30);
 const V4_WAIT: Duration = Duration::from_secs(3);
 
-/// Domain -> its IPv4 (None: it has none) and when that was looked up.
-static V4: Mutex<Option<HashMap<String, (Option<Ipv4Addr>, Instant)>>> = Mutex::new(None);
+/// Domain -> its last known public IPv4 (None: it has none, or was never
+/// resolved) and when to look it up again.
+type V4Cache = HashMap<String, (Option<Ipv4Addr>, Instant)>;
+static V4: Mutex<Option<V4Cache>> = Mutex::new(None);
 
-/// The public IPv4 a domain points at, looked up on the master and kept for
-/// a few minutes. A lookup that fails or times out keeps the last answer. Runs
-/// on the blocking pool, where the subscription is rendered.
-fn resolve_v4(name: &str) -> Option<Ipv4Addr> {
-    let key = name.to_ascii_lowercase();
-    let cached = V4.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned());
-    if let Some((ip, at)) = &cached {
-        if at.elapsed() < V4_TTL {
-            return *ip;
-        }
-    }
-    let fresh = tokio::runtime::Handle::try_current().ok().and_then(|h| {
-        h.block_on(async {
-            let addrs = tokio::time::timeout(V4_WAIT, tokio::net::lookup_host((key.as_str(), 0))).await.ok()?.ok()?;
-            Some(addrs.filter_map(|a| if let IpAddr::V4(v) = a.ip() { Some(v) } else { None }).find(|v| crate::dns::public_ip(&IpAddr::V4(*v))))
-        })
-    });
-    match fresh {
+/// The names in `names` that are due for a lookup, each once.
+fn v4_due(cache: &V4Cache, names: &[&str], now: Instant) -> Vec<String> {
+    let mut due: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).filter(|n| cache.get(n).is_none_or(|(_, again)| *again <= now)).collect();
+    due.sort_unstable();
+    due.dedup();
+    due
+}
+
+/// Keeps what a lookup gave. A failed one (None) leaves the last answer in
+/// place and is remembered too, or every request would wait for it again.
+fn v4_store(cache: &mut V4Cache, name: String, answer: Option<Option<Ipv4Addr>>, now: Instant) {
+    match answer {
         Some(ip) => {
-            V4.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, (ip, Instant::now()));
-            ip
+            cache.insert(name, (ip, now + V4_TTL));
         }
-        None => cached.and_then(|(ip, _)| ip),
+        None => cache.entry(name).or_insert((None, now)).1 = now + V4_RETRY,
     }
+}
+
+/// Looks up the domains whose answer is missing or old, all at once, so that
+/// `cached_v4` has them: a dead resolver costs one V4_WAIT however many
+/// entries there are. Runs on the blocking pool, where the subscription is
+/// rendered.
+fn refresh_v4(names: &[&str]) {
+    let due = v4_due(V4.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new), names, Instant::now());
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    if due.is_empty() {
+        return;
+    }
+    let answers = rt.block_on(async {
+        let lookups: Vec<_> = due.into_iter().map(|name| tokio::spawn(async move { (lookup_v4(&name).await, name) })).collect();
+        let mut answers = Vec::new();
+        for l in lookups {
+            answers.extend(l.await);
+        }
+        answers
+    });
+    let mut cache = V4.lock().unwrap_or_else(|e| e.into_inner());
+    for (answer, name) in answers {
+        v4_store(cache.get_or_insert_with(HashMap::new), name, answer, Instant::now());
+    }
+}
+
+/// The public IPv4 a domain points at (Some(None): it has none), or None when
+/// the lookup failed or took longer than V4_WAIT.
+async fn lookup_v4(name: &str) -> Option<Option<Ipv4Addr>> {
+    let addrs = tokio::time::timeout(V4_WAIT, tokio::net::lookup_host((name, 0))).await.ok()?.ok()?;
+    Some(addrs.filter_map(|a| if let IpAddr::V4(v) = a.ip() { Some(v) } else { None }).find(|v| crate::dns::public_ip(&IpAddr::V4(*v))))
+}
+
+/// What `refresh_v4` last found for a domain.
+fn cached_v4(name: &str) -> Option<Ipv4Addr> {
+    V4.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&name.to_ascii_lowercase())?.0
 }
 
 /// `trusted`: entries whose AnyTLS currently serves a CA-issued certificate.
@@ -769,7 +808,12 @@ fn render(app: &App, token: &str, query: SubQuery, headers: &HeaderMap) -> Respo
             .map(|n| n.id)
             .collect()
     };
-    let list = if user.enabled { proxies(&user, &entries, &trusted, &resolve_v4) } else { Vec::new() };
+    let list = if user.enabled {
+        refresh_v4(&entries.iter().filter_map(|n| host_domain(n)).collect::<Vec<_>>());
+        proxies(&user, &entries, &trusted, &cached_v4)
+    } else {
+        Vec::new()
+    };
 
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
     let format = query.format.as_deref().and_then(Format::parse).unwrap_or_else(|| Format::from_agent(&ua));
@@ -933,6 +977,25 @@ mod tests {
         ];
         assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
         assert!(!clash(&Plan { direct: vec![], direct_domains: vec![], proxies: list, url: String::new() }, false).contains("2001:db8"));
+    }
+
+    #[test]
+    fn a_failed_lookup_is_not_repeated_at_once() {
+        let mut cache = V4Cache::new();
+        let (t, ip) = (Instant::now(), Ipv4Addr::new(203, 0, 113, 4));
+        assert_eq!(v4_due(&cache, &["B.example.com", "a.example.com", "b.example.com"], t), ["a.example.com", "b.example.com"]);
+        v4_store(&mut cache, "a.example.com".into(), Some(Some(ip)), t);
+        v4_store(&mut cache, "b.example.com".into(), None, t); // never resolved, and failing
+        assert!(v4_due(&cache, &["a.example.com", "b.example.com"], t).is_empty());
+        assert_eq!(cache["b.example.com"].0, None);
+        assert_eq!(v4_due(&cache, &["a.example.com", "b.example.com"], t + V4_RETRY), ["b.example.com"]);
+        // A failure after the answer grew old keeps that answer.
+        let later = t + V4_TTL;
+        assert_eq!(v4_due(&cache, &["a.example.com"], later), ["a.example.com"]);
+        v4_store(&mut cache, "a.example.com".into(), None, later);
+        assert_eq!(cache["a.example.com"].0, Some(ip));
+        assert!(v4_due(&cache, &["a.example.com"], later).is_empty());
+        assert_eq!(v4_due(&cache, &["a.example.com"], later + V4_RETRY), ["a.example.com"]);
     }
 
     #[test]
