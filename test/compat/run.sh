@@ -8,7 +8,9 @@
 #
 # BIN must hold the client binaries: xray-<version> (any number of them),
 # mihomo and sing-box. Missing clients are skipped. ONLY=<regex> runs only the
-# matching cases.
+# matching cases. Xray must be 25.10.15 or later: older ones do not know the
+# flat outbound settings used here, and 26.12.22 refuses the old "vnext" and
+# "servers".
 #
 # The COUNTED column checks the node's per-user traffic accounting: a case
 # fails if the node counted less than the payload, which also catches a client
@@ -134,7 +136,7 @@ xray_vless() { # <xray> <uuid> <flow> <fingerprint> [shortId]
 {"log": {"loglevel": "warning"},
  "inbounds": [{"listen": "127.0.0.1", "port": ${SOCKS#*:}, "protocol": "socks", "settings": {"udp": true}}],
  "outbounds": [{"protocol": "vless",
-   "settings": {"vnext": [{"address": "127.0.0.1", "port": $VLESS_PORT, "users": [{"id": "$2", "encryption": "none", "flow": "$3"}]}]},
+   "settings": {"address": "127.0.0.1", "port": $VLESS_PORT, "id": "$2", "encryption": "none", "flow": "$3"},
    "streamSettings": {"network": "tcp", "security": "reality",
      "realitySettings": {"serverName": "$SNI", "fingerprint": "$4", "publicKey": "$PUB", "shortId": "${5:-$SID}"}}}]}
 JSON
@@ -145,7 +147,7 @@ xray_ss() {
   cat > "$WORK/xray-ss.json" <<JSON
 {"log": {"loglevel": "warning"},
  "inbounds": [{"listen": "127.0.0.1", "port": ${SOCKS#*:}, "protocol": "socks", "settings": {"udp": true}}],
- "outbounds": [{"protocol": "shadowsocks", "settings": {"servers": [{"address": "127.0.0.1", "port": $SS_PORT, "method": "2022-blake3-aes-128-gcm", "password": "$SS_PSK:$SS_KEY"}]}}]}
+ "outbounds": [{"protocol": "shadowsocks", "settings": {"address": "127.0.0.1", "port": $SS_PORT, "method": "2022-blake3-aes-128-gcm", "password": "$SS_PSK:$SS_KEY"}}]}
 JSON
   exec "$1" run -c "$WORK/xray-ss.json"
 }

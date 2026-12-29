@@ -7,7 +7,7 @@
 #   - an expired user is blocked
 #   - counters survive a restart
 #
-#   BIN=/path/to/clients test/compat/limits.sh     (needs xray-* and sing-box)
+#   BIN=/path/to/clients test/compat/limits.sh     (needs xray-*, 25.10.15 or later, and sing-box)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 BIN=${BIN:?set BIN to the directory with client binaries}
@@ -71,7 +71,7 @@ cat > "$WORK/xray.json" <<JSON
 {"log": {"loglevel": "warning"},
  "inbounds": [{"listen": "127.0.0.1", "port": ${SOCKS_A#*:}, "protocol": "socks"}],
  "outbounds": [{"protocol": "vless",
-   "settings": {"vnext": [{"address": "127.0.0.1", "port": $VLESS_PORT, "users": [{"id": "$UUID_A", "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+   "settings": {"address": "127.0.0.1", "port": $VLESS_PORT, "id": "$UUID_A", "encryption": "none", "flow": "xtls-rprx-vision"},
    "streamSettings": {"network": "tcp", "security": "reality",
      "realitySettings": {"serverName": "$SNI", "fingerprint": "chrome", "publicKey": "$PUB", "shortId": ""}}}]}
 JSON

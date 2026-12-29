@@ -13,7 +13,7 @@
 # Finally exit1 is stopped and started again: final is [exit1, exit2], so
 # traffic must fall back to exit2 and come back to exit1.
 #
-#   BIN=/path/to/clients test/compat/chain.sh      (needs xray-*)
+#   BIN=/path/to/clients test/compat/chain.sh      (needs xray-*, 25.10.15 or later)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 BIN=${BIN:?set BIN to the directory with client binaries}
@@ -89,11 +89,14 @@ cat > "$WORK/xray.json" <<JSON
 {"log": {"loglevel": "warning"},
  "inbounds": [{"listen": "127.0.0.1", "port": ${SOCKS#*:}, "protocol": "socks", "settings": {"udp": true}}],
  "outbounds": [{"protocol": "vless",
-   "settings": {"vnext": [{"address": "127.0.0.1", "port": $ENTRY_PORT, "users": [{"id": "$UUID", "encryption": "none", "flow": "xtls-rprx-vision"}]}]},
+   "settings": {"address": "127.0.0.1", "port": $ENTRY_PORT, "id": "$UUID", "encryption": "none", "flow": "xtls-rprx-vision"},
    "streamSettings": {"network": "tcp", "security": "reality",
      "realitySettings": {"serverName": "$SNI", "fingerprint": "chrome", "publicKey": "$PUB", "shortId": ""}}}]}
 JSON
 "$XRAY" run -c "$WORK/xray.json" > "$WORK/xray.log" 2>&1 &
+# Xray's servers block private targets unless told otherwise, and every target
+# here is on localhost. The setting is "firewall" since 26.12.22 and was
+# "finalRules" before; each version ignores or merely warns about the other.
 cat > "$WORK/upstream.json" <<JSON
 {"log": {"loglevel": "warning", "access": "$WORK/upstream-access.log"},
  "inbounds": [{"listen": "127.0.0.1", "port": $UPSTREAM_PORT, "protocol": "vless",
@@ -101,7 +104,7 @@ cat > "$WORK/upstream.json" <<JSON
    "streamSettings": {"network": "tcp", "security": "none"}},
   {"listen": "127.0.0.1", "port": $SSUP_PORT, "protocol": "shadowsocks",
    "settings": {"method": "aes-128-gcm", "password": "$UPSTREAM_UUID", "network": "tcp,udp"}}],
- "outbounds": [{"protocol": "freedom"}]}
+ "outbounds": [{"protocol": "freedom", "settings": {"firewall": [{"action": "allow"}], "finalRules": [{"action": "allow"}]}}]}
 JSON
 "$XRAY" run -c "$WORK/upstream.json" > "$WORK/upstream.log" 2>&1 &
 sleep 2
