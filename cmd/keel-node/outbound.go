@@ -109,7 +109,7 @@ type outbound interface {
 }
 
 // router picks an outbound per connection. It is replaced as a whole on
-// reload; connections keep the router they started with.
+// reload; see reroute.go for what happens to connections then.
 type router struct {
 	rules    []routeRule
 	final    []string
@@ -121,6 +121,8 @@ type router struct {
 	// allowPrivate mirrors route.allow_private; without it an IP literal
 	// that is not public is refused whichever outbound would carry it.
 	allowPrivate bool
+	relays       *relays
+	next         atomic.Pointer[router] // what replaced this router
 }
 
 // refused reports a destination no outbound may carry: the direct dialer
@@ -146,6 +148,10 @@ func newRouter(c *Config, previous *router) (*router, error) {
 		health:       make(map[string]*outboundHealth),
 		healthCheck:  newHealthCheck(c.Route.HealthCheck),
 		allowPrivate: c.Route.AllowPrivate,
+		relays:       new(relays),
+	}
+	if previous != nil && previous.relays != nil {
+		r.relays = previous.relays
 	}
 	if len(r.final) == 0 {
 		r.final = []string{"direct"}
@@ -208,14 +214,23 @@ func newRouter(c *Config, previous *router) (*router, error) {
 
 // pick returns the outbound for destination, its tag and a label for logs.
 func (r *router) pick(destination M.Socksaddr) (outbound, string, string) {
+	name, route := r.route(destination)
+	tag := r.firstAlive(route)
+	if name == "" {
+		return r.outbound[tag], tag, tag
+	}
+	return r.outbound[tag], tag, name + "->" + tag
+}
+
+// route returns the outbounds for destination in fallback order, and the
+// rule that says so ("" for the default).
+func (r *router) route(destination M.Socksaddr) (string, []string) {
 	for _, rule := range r.rules {
 		if rule.list.match(destination) {
-			tag := r.firstAlive(rule.outbound)
-			return r.outbound[tag], tag, rule.name + "->" + tag
+			return rule.name, rule.outbound
 		}
 	}
-	tag := r.firstAlive(r.final)
-	return r.outbound[tag], tag, tag
+	return "", r.final
 }
 
 // firstAlive returns the first outbound of list that is not known to be
@@ -242,12 +257,13 @@ func (r *router) relayTCP(ctx context.Context, user string, conn net.Conn, desti
 		N.ReportHandshakeFailure(conn, errPrivateDestination)
 		return
 	}
-	out, tag, label := r.pick(destination)
+	r, tag, label, done := r.track(conn, destination)
+	defer done()
 	if verbose {
 		log.Print("[", user, "] tcp ", destination, " via ", label)
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
-	remote, err := out.dialTCP(dialCtx, destination)
+	remote, err := r.outbound[tag].dialTCP(dialCtx, destination)
 	cancel()
 	if err != nil {
 		r.dialFailed(tag)
@@ -391,11 +407,12 @@ func (u *udpRoutes) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 
 func (u *udpRoutes) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	destination = destination.Unwrap()
-	if u.r.refused(destination) {
+	r := u.r.latest()
+	if r.refused(destination) {
 		buffer.Release()
 		return nil // drop, keep the session
 	}
-	out, tag, label := u.r.pick(destination)
+	out, tag, label := r.pick(destination)
 	u.mu.Lock()
 	if remote := u.remotes[tag]; remote != nil {
 		u.mu.Unlock()
@@ -457,7 +474,7 @@ func (u *udpRoutes) open(out outbound, tag string, destination M.Socksaddr) {
 	remote, err := out.listenUDP(dialCtx, destination)
 	cancel()
 	if err != nil {
-		u.r.dialFailed(tag)
+		u.r.latest().dialFailed(tag)
 		if verbose {
 			log.Print("[", u.user, "] udp ", destination, ": ", err)
 		}

@@ -1117,7 +1117,7 @@ const actions = {
     const n = node(+el.dataset.id), x = +el.dataset.exit;
     const label = x ? exit(x).name : '直连';
     const fallback = (n.default_fallback || []).filter(id => id !== x);
-    act(() => api('PATCH', `/api/nodes/${n.id}`, { default_exit: x, default_fallback: fallback }), `${nm(n)} 默认改走 ${label}。已热更新，现有连接不断。`);
+    act(() => api('PATCH', `/api/nodes/${n.id}`, { default_exit: x, default_fallback: fallback }), `${nm(n)} 默认改走 ${label}。已热更新，正在用旧线路的连接会断开重连。`);
   },
   'rule-del'(el) {
     const n = node(+el.dataset.id), rid = el.dataset.rule;
@@ -1357,7 +1357,7 @@ async function copyText(text) {
 
 function setRules(n, rules, msg) {
   const body = rules.map(r => ({ ruleset: r.ruleset, exit_id: r.exit_id, fallback: (r.fallback || []).filter(id => id !== r.exit_id) }));
-  act(() => api('PUT', `/api/nodes/${n.id}/rules`, { rules: body }), msg + '已热更新。');
+  act(() => api('PUT', `/api/nodes/${n.id}/rules`, { rules: body }), msg + '已热更新，正在用旧线路的连接会断开重连。');
 }
 
 // rule '' is the default exit's fallback list, otherwise that rule's.

@@ -340,11 +340,15 @@ func (n *node) reloadFile(path string) {
 func (n *node) reload(config *Config) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	r, err := newRouter(config, currentRouter.Load())
+	old := currentRouter.Load()
+	r, err := newRouter(config, old)
 	if err != nil {
 		return err
 	}
 	currentRouter.Store(r)
+	if old != nil {
+		old.replacedBy(r)
+	}
 	n.config.Store(config)
 	n.prober.setTargets(config.Probes, config.Route.IPv4Only, time.Duration(config.ProbeInterval))
 	n.destProber.setTargets(destTargets(config.DestProbes), config.Route.IPv4Only, destProbeInterval)
