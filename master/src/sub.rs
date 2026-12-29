@@ -11,9 +11,9 @@
 //! - Stash: the same YAML minus mihomo-only keys.
 //! - sing-box (SFI / SFA / SFM): JSON for 1.12 and later.
 //! - Surge: a managed profile; Surge has no VLESS, so AnyTLS entries only.
-//! - Loon: a subscription there only ever holds nodes, so the app gets node
-//!   lines; `?format=loon` is the full config to import once, whose groups
-//!   list that node subscription.
+//! - Loon: one full config that serves both ways of adding the link. Its
+//!   [Proxy] section is what a node subscription reads; imported as a config,
+//!   its groups list the node subscription `?format=loon-nodes`.
 //! - anything else (v2rayN, NekoBox, Shadowrocket, ...): base64 share links,
 //!   routing left to the client.
 
@@ -635,15 +635,20 @@ fn loon_nodes(list: &[Proxy]) -> String {
     s
 }
 
-/// Full Loon config. The nodes stay in a subscription of their own, so Loon
-/// refreshes them without the config being imported again.
+/// Full Loon config, also what Loon gets when the link is added as a node
+/// subscription: those hold nodes only, read from [Proxy]
+/// (https://nsloon.app/docs/Node/subscription). The groups list a node
+/// subscription of their own instead of [Proxy], so Loon refreshes the nodes
+/// without the config being imported again.
 ///
 /// Loon tries every domain rule before any IP rule, and local rules before
 /// remote ones, whatever order they are written in.
 fn loon(plan: &Plan) -> String {
     let mut s = String::from(
-        "[General]\nskip-proxy = 192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,localhost,*.local\nbypass-tun = 10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,224.0.0.0/4,255.255.255.255/32\ndns-server = 223.5.5.5,119.29.29.29\ndoh-server = https://dns.alidns.com/dns-query\n\n[Remote Proxy]\n",
+        "[General]\nskip-proxy = 192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,localhost,*.local\nbypass-tun = 10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,224.0.0.0/4,255.255.255.255/32\ndns-server = 223.5.5.5,119.29.29.29\ndoh-server = https://dns.alidns.com/dns-query\n\n[Proxy]\n",
     );
+    s.push_str(&loon_nodes(&plan.proxies));
+    s.push_str("\n[Remote Proxy]\n");
     let all = if plan.proxies.is_empty() {
         "DIRECT"
     } else {
@@ -755,8 +760,8 @@ impl Format {
         } else if has(&["surge"]) {
             Format::Surge
         } else if has(&["loon/"]) {
-            // The app only asks by itself for a node subscription.
-            Format::LoonNodes
+            // The app does not say whether it wants a config or nodes.
+            Format::Loon
         } else if has(&["mihomo", "clash", "meta"]) {
             // Every Clash still maintained is mihomo underneath.
             Format::Mihomo
@@ -914,7 +919,8 @@ mod tests {
         assert!(Format::from_agent("flclash/v0.8 clash.meta") == Format::Mihomo);
         assert!(Format::from_agent("sfi/1.12.0 (build 1; sing-box 1.12.0)") == Format::SingBox);
         assert!(Format::from_agent("surge ios/3245") == Format::Surge);
-        assert!(Format::from_agent("loon/1028 cfnetwork/3860.300.31 darwin/25.2.0") == Format::LoonNodes);
+        assert!(Format::from_agent("loon/1028 cfnetwork/3860.300.31 darwin/25.2.0") == Format::Loon);
+        assert!(Format::parse("loon-nodes") == Some(Format::LoonNodes));
         assert!(Format::parse("loon") == Some(Format::Loon));
         assert!(Format::from_agent("shadowrocket/2070 cfnetwork") == Format::Links);
         assert!(Format::from_agent("v2rayn/7.0") == Format::Links);
@@ -1054,9 +1060,12 @@ mod tests {
         assert!(s.contains("IP-CIDR,203.0.113.7/32,DIRECT,no-resolve"));
         assert!(s.contains("IP-CIDR,149.154.172.0/22,TG DC1/3 美国,no-resolve"));
         assert!(s.contains("GlobalMedia_Domain.list,policy=流媒体,"));
-        // FINAL closes [Rule]; credentials stay in the node subscription.
+        // FINAL closes [Rule].
         assert!(s.contains("FINAL,PROXY\n\n[Remote Rule]"));
-        assert!(!s.contains("d0529668"));
+        // [Proxy] holds exactly the node lines, for the link added as a node
+        // subscription.
+        let nodes = s.split("\n[Proxy]\n").nth(1).and_then(|r| r.split("\n[Remote Proxy]\n").next());
+        assert_eq!(nodes, Some(loon_nodes(&plan().proxies).as_str()));
     }
 
     #[test]
