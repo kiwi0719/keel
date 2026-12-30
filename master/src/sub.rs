@@ -356,8 +356,16 @@ dns:
 /// Resolvers for domains the rules send DIRECT.
 const CN_DNS: &str = "['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']";
 
+/// Stash does not document what it resolves with when a config has no dns, so
+/// it is told. It asks these servers directly, not by the rules, so they must
+/// be reachable from the mainland; given by address, they need no resolver
+/// themselves. mihomo's enhanced-mode, respect-rules and direct-nameserver are not
+/// Stash's.
 const STASH_HEAD: &str = "mode: rule
 log-level: info
+dns:
+  default-nameserver: [223.5.5.5, 119.29.29.29]
+  nameserver: ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']
 ";
 
 fn clash(plan: &Plan, stash: bool) -> String {
@@ -439,8 +447,8 @@ fn clash(plan: &Plan, stash: bool) -> String {
     // when the address is in China. That is what catches the backends of mini
     // programs, on domains no list enumerates, where apps cannot be told apart
     // (iOS). The price: foreign domains no list has are looked up too. mihomo
-    // asks a foreign resolver through the proxy (MIHOMO_HEAD); Stash uses the
-    // app's own DNS settings, Surge and Loon a domestic resolver. Apple
+    // asks a foreign resolver through the proxy (MIHOMO_HEAD); Stash, Surge
+    // and Loon ask a domestic one. Apple
     // (updates, iCloud, App Store) has mainland CDNs and is not in ChinaMax, so
     // it goes direct by its own list.
     let _ = write!(y, "  - RULE-SET,Apple,DIRECT,no-resolve\n  - RULE-SET,ChinaMax,DIRECT\n  - GEOIP,CN,DIRECT\n  - MATCH,{PROXY}\n");
@@ -878,7 +886,6 @@ mod tests {
         assert!(!clash(&p, true).contains("PROCESS-NAME"));
         assert!(!surge(&p).contains("PROCESS-NAME"));
         assert!(clash(&p, true).contains("GEOIP,CN,DIRECT\n"));
-        assert!(!clash(&p, true).contains("dns:"));
         assert!(surge(&p).contains("GEOIP,CN,DIRECT\n"));
         assert!(surge(&p).contains("DOMAIN-SUFFIX,mp.example.cn,DIRECT"));
         assert!(singbox(&p).contains("\"domain_suffix\""));
@@ -1024,6 +1031,18 @@ mod tests {
         assert!(dns.contains("\n    '+.mp.example.cn': ['https://223.5.5.5/"));
         // The policy names rule sets that must exist.
         assert!(y.contains("\n  ChinaMax:\n") && y.contains("\n  Apple:\n"));
+    }
+
+    #[test]
+    fn stash_has_dns() {
+        let y = clash(&plan(), true);
+        let dns = &y[y.find("\ndns:\n").unwrap()..y.find("\nproxies:\n").unwrap()];
+        assert!(dns.contains("\n  nameserver: ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query']"));
+        for key in ["respect-rules", "enhanced-mode", "direct-nameserver"] {
+            assert!(!dns.contains(key), "{key} is mihomo's");
+        }
+        // Asking 1.1.1.1 through the proxy broke many sites (2026-11-28).
+        assert!(!dns.contains("follow-rule") && !dns.contains("1.1.1.1"));
     }
 
     #[test]
